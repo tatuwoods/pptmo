@@ -51,8 +51,11 @@ def test_upload_oversize_friendly(client, monkeypatch):
 
 
 def test_health_reports_version(client):
+    import main as app_module
+
     resp = client.get("/api/health")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["version"] == "0.6.0"
+    # 与 FastAPI 应用的版本同源；右边的字面量钉住本次发布，升级时两处一起改
+    assert body["version"] == app_module.app.version == "0.7.0"
     assert body["ok"] is True

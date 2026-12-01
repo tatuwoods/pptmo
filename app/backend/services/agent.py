@@ -2,18 +2,23 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import os
 import re
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import ai, edits, streaming
+from . import (
+    ai, chart_build, consistency, copyedit, edits, lint, outline, picture_edit, shape_style,
+    shapes_draw, streaming, table_style,
+)
 
 EventEmitter = Callable[[str, Dict[str, Any]], None]
 
 EMU_PER_CM = 360000
 MAX_OPS_PER_CALL = 6
 MAX_TOOL_RESULT_CHARS = 12000
+MAX_XML_CHARS = 4000  # inspect_xml 返回的原始 OOXML 上限（超出截断并标 truncated）
 DEFAULT_SLIDE_WIDTH = 12192000
 DEFAULT_SLIDE_HEIGHT = 6858000
 
@@ -28,6 +33,16 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
 
 MAX_STEPS = _env_int("AI_MAX_STEPS", 10, 2, 16)
 MAX_OPS = _env_int("AI_MAX_OPS", 24, 4, 60)
+
+
+def _hashable(value: Any) -> Any:
+    """去重键的每个元素都必须可哈希：pages / sections 这类字段可能是 list 或 dict，
+    直接放进 tuple 会在去重集合上抛 TypeError（v0.3 起批量页操作传列表就会崩）。"""
+    if isinstance(value, (list, tuple)):
+        return tuple(_hashable(item) for item in value)
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return value
 
 STYLE_KEYS = ("font_size_pt", "font_name", "bold", "italic", "color", "alignment")
 TEXT_ACTIONS = {"edit", "clear", "delete_textbox"}
@@ -134,10 +149,56 @@ ACTION_ALIASES = {
     "alt_text": "set_alt_text",
     "fix_issues": "fix_issues",
     "lint_fix": "fix_issues",
+    # v0.7：原生图表创建补通（edits 早有实现）/ 段落排版 / 文本框自适应 / 分节 / 原始 XML
+    "add_chart": "add_chart",
+    "new_chart": "add_chart",
+    "create_chart": "add_chart",
+    "insert_chart": "add_chart",
+    "paragraph_format": "paragraph_format",
+    "format_paragraphs": "paragraph_format",
+    "set_text_fit": "set_text_fit",
+    "text_fit": "set_text_fit",
+    "set_sections": "set_sections",
+    "sections": "set_sections",
+    "inspect_xml": "inspect_xml",
+    "read_xml": "inspect_xml",
+    "get_xml": "inspect_xml",
+    # v0.7：形状样式 / 图片编辑 / 表格样式 / 画形状与线条 / 组合 / 表格转图表 / 大纲生成页面
+    "set_shape_style": "set_shape_style",
+    "shape_style": "set_shape_style",
+    "style_shape": "set_shape_style",
+    "edit_picture": "edit_picture",
+    "picture_edit": "edit_picture",
+    "crop_picture": "edit_picture",
+    "table_style": "table_style",
+    "style_table": "table_style",
+    "add_shape": "add_shape",
+    "insert_shape": "add_shape",
+    "draw_shape": "add_shape",
+    "add_line": "add_line",
+    "insert_line": "add_line",
+    "add_connector": "add_line",
+    "group_objects": "group_objects",
+    "group_shapes": "group_objects",
+    "ungroup": "ungroup",
+    "ungroup_objects": "ungroup",
+    "ungroup_shapes": "ungroup",
+    "chart_from_table": "chart_from_table",
+    "table_to_chart": "chart_from_table",
+    "table_chart": "chart_from_table",
+    "add_outline_slides": "add_outline_slides",
+    "outline_slides": "add_outline_slides",
+    "from_outline": "add_outline_slides",
+    # v0.7：AI 文案改写 / 一致性检查（工具）
+    "rewrite_text": "rewrite_text",
+    "rewrite_texts": "rewrite_text",
+    "consistency_check": "consistency_check",
+    "check_consistency": "consistency_check",
+    "consistency": "consistency_check",
 }
 
 # slide-level operations submitted through propose_operations like any other op
-SLIDE_ACTIONS = {"duplicate_slide", "add_slide", "delete_slide", "move_slide"}
+SLIDE_ACTIONS = {"duplicate_slide", "add_slide", "delete_slide", "move_slide", "add_outline_slides"}
 
 # v0.3 batch / enhanced edit operations routed to edits.apply_patches_to_file
 V03_ACTIONS = {
@@ -169,6 +230,20 @@ V03_ACTIONS = {
     "edit_props",
     "set_alt_text",
     "fix_issues",
+    # v0.7：原生图表创建 / 段落排版 / 文本框自适应 / 分节
+    "add_chart",
+    "paragraph_format",
+    "set_text_fit",
+    "set_sections",
+    # v0.7：形状样式 / 图片编辑 / 表格样式 / 画形状与线条 / 组合 / 表格转图表
+    "set_shape_style",
+    "edit_picture",
+    "table_style",
+    "add_shape",
+    "add_line",
+    "group_objects",
+    "ungroup",
+    "chart_from_table",
 }
 
 TOOL_NAMES = {
@@ -178,10 +253,13 @@ TOOL_NAMES = {
     "read_table",
     "inspect_shapes",
     "read_notes",
+    "inspect_xml",
     "propose_operations",
     "plan",
     "undo_last",
     "vision_check",
+    "rewrite_text",
+    "consistency_check",
     "finish",
 }
 
@@ -198,9 +276,32 @@ DECK_INTENT_RE = re.compile(
 )
 NUMBER_ONLY_RE = re.compile(r"^\d{1,4}$")
 COLOR_RE = re.compile(r"^[0-9A-F]{6}$")
+# add_chart 的规范类型名（中文别名在 store 里归一到这些；与 edits._CHART_TYPE_ALIASES 对齐）
+_CANONICAL_CHART_TYPES = ("column", "bar_h", "line", "pie", "area", "doughnut")
 # 只给走得通的路：指令一旦点名了页面，自动扩范围不会生效，
 # 所以不再建议「在指令里写全局/整份后重发」
 _DECK_SCOPE_HINT = "该操作作用于整份文稿，需要整份范围；请让用户把范围切到「整份文稿」后重发"
+# v0.7：形状的 prst → 规范英文名（SHAPE_KINDS 的键之一；add_shape 的 kind 归一到它）
+_SHAPE_PRST_NAMES = {prst: english for english, _zh, prst in shapes_draw._KINDS}
+# 线条虚线的 OOXML 取值 → 引擎认的友好名（dashDotDot 写作 lgDashDotDot，回填时要还原成键名）
+_LINE_DASH_NAMES = {value: key for key, value in shapes_draw._DASH_STYLES.items()}
+# v0.7：rewrite_text / consistency_check 工具
+MAX_REPORT_ISSUES = 15      # consistency_check 观察结果里最多列多少条 issue
+MAX_REPORT_REASONS = 6      # rewrite_text 观察结果里最多列多少类跳过原因
+MAX_PROP_CHARS = 500        # 单个文档属性的长度上限
+# stream_chat_json 只认顶层 JSON 对象，而规划器文本模式的提示要的是 JSON 数组：
+# 追加这句让模型把数组包进 items 键下（规划器的解析器认这层包装；与 main.REWRITE_WRAP_INSTRUCTION 同文）
+REWRITE_WRAP_INSTRUCTION = (
+    "\n输出包装：最外层必须是一个 JSON 对象，把结果数组放在 items 键下返回，"
+    '形如 {"items": [{"id": "对象 id", "text": "新文本"}]}；数组元素与上述规则完全一致。'
+)
+# 一致性检查类型的中文名（consistency.KIND_LABELS 只列了可自动修复的那几类）
+_CONSISTENCY_KIND_LABELS = {
+    "term_case": "术语大小写", "punctuation_width": "标点全半角", "quote_style": "引号样式",
+    "ellipsis": "省略号写法", "duplicate_punct": "重复标点", "space_before_punct": "标点前空格",
+    "edge_whitespace": "多余空格", "number_format": "数字格式", "date_format": "日期格式",
+    "spacing_cjk_latin": "中英文间距", "leftover_placeholder": "残留占位符",
+}
 
 
 def _as_int(value: Any) -> Optional[int]:
@@ -230,6 +331,12 @@ def _as_float(value: Any) -> Optional[float]:
         return None
 
 
+def _finite_float(value: Any) -> Optional[float]:
+    """_as_float 再排除 NaN/Inf：图表数值 / 排版参数里混进来时按非法处理。"""
+    number = _as_float(value)
+    return number if number is not None and math.isfinite(number) else None
+
+
 def _as_bool(value: Any) -> Optional[bool]:
     if isinstance(value, bool):
         return value
@@ -243,6 +350,83 @@ def _as_bool(value: Any) -> Optional[bool]:
     if text in ("0", "false", "no", "n", "否"):
         return False
     return None
+
+
+def _engine_reason(exc: BaseException, prefix: str) -> str:
+    """引擎 ValueError 的中文说明；去掉函数名前缀（如 'set_shape_style: '），与其余操作的理由同一风格。"""
+    text = str(exc).strip() or "参数无效"
+    marker = prefix + ": "
+    return text[len(marker):] if text.startswith(marker) else text
+
+
+def _tidy(value: Any) -> Any:
+    """引擎归一后的参数：去掉 None 值的键，整数值的 float 写成 int（卡片 / 去重键稳定）。"""
+    if isinstance(value, dict):
+        return {key: _tidy(item) for key, item in value.items() if item is not None}
+    if isinstance(value, list):
+        return [_tidy(item) for item in value]
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _json_key(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _emu_int(value: Any) -> Optional[int]:
+    """整数 EMU：int（含 Length）与整数值的 float；bool、带小数、字符串都不算（与 shapes_draw._int 一致）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not value.is_integer():
+        return None
+    return int(value)
+
+
+def _chart_type_label(chart_type: str) -> str:
+    """规范图表类型名 → 中文（取 _CHART_TYPE_ALIASES 里同一枚举的第一个中文别名）。"""
+    wanted = edits._CHART_TYPE_ALIASES[chart_type]
+    chinese = [alias for alias in edits._CHART_TYPE_ALIASES
+               if not alias.isascii() and edits._CHART_TYPE_ALIASES[alias] == wanted]
+    return chinese[0] if chinese else chart_type
+
+
+def _style_target_error(entry: Dict[str, Any], shape_id: str, action: str) -> Optional[str]:
+    """set_shape_style 不接的目标：组合 / 表格 / 单元格 / 图表 / SmartArt（引擎只写 sp / pic / cxnSp 的 spPr）。"""
+    kind = str(entry.get("kind") or "")
+    if kind == "group":
+        return f"{action} 不支持组合对象：{shape_id}；请对组内成员逐个设置（read_slides 可取组内 shape_id）"
+    if kind in ("table", "table_cell"):
+        return f"{action} 不支持表格：{shape_id}；表格样式请用 table_style"
+    if kind == "chart":
+        return f"{action} 不支持图表对象：{shape_id}"
+    if kind in ("smartart", "smartart_node"):
+        return f"{action} 不支持 SmartArt 对象：{shape_id}（SmartArt 只能改文字）"
+    return None
+
+
+def _whitespace_only_patch(patch: Dict[str, Any]) -> bool:
+    """只差空白的 edit：store 会按「新文本与原文相同」拒掉（这类修正只能走 /apply 直通路径）。"""
+    return edits.normalize_text(patch.get("before")) == edits.normalize_text(patch.get("after"))
+
+
+def _count_reasons(entries: List[Dict[str, Any]]) -> List[Tuple[str, int]]:
+    """跳过原因按出现次数降序（平局按字典序）→ [(reason, count)]。"""
+    counts: Dict[str, int] = {}
+    for entry in entries:
+        reason = str((entry or {}).get("reason") or "未知原因")
+        counts[reason] = counts.get(reason, 0) + 1
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+
+
+def _reasons_text(entries: List[Dict[str, Any]]) -> str:
+    """'原因甲 ×2、原因乙 ×1'（最多 MAX_REPORT_REASONS 类，其余归为「等」）。"""
+    ranked = _count_reasons(entries)
+    shown = ranked[:MAX_REPORT_REASONS]
+    parts = [f"{reason} ×{count}" for reason, count in shown]
+    if len(ranked) > len(shown):
+        parts.append(f"等共 {len(ranked)} 类")
+    return "、".join(parts)
 
 
 def _clip(value: Any, limit: int) -> str:
@@ -427,11 +611,15 @@ class _DeckView:
         scope_slides: List[int],
         slide_size: Optional[Dict[str, Any]],
         notes: Optional[List[Dict[str, Any]]] = None,
+        pptx_path: Optional[Any] = None,
     ) -> None:
         self.objects = [obj for obj in objects if obj.get("shape_id") is not None]
         self.notes = [item for item in (notes or []) if isinstance(item, dict)]
         self.elements = [elem for elem in elements if elem.get("shape_id") is not None]
         self.tables = [table for table in tables if table.get("shape_id") is not None]
+        # v0.7 inspect_xml：原始 OOXML 只能从文稿文件读；调用方不传时该工具报不可用
+        self.pptx_path = pptx_path
+        self._xml_prs = None
         self.total_slides = max(0, int(total_slides))
         self.scope_slides = sorted({int(index) for index in scope_slides})
         self.scope_set = set(self.scope_slides)
@@ -540,6 +728,8 @@ class _DeckView:
             return None, "对象不存在，请先读取页面或使用 search_text 查找"
         if not self.is_scoped(_slide_index_of(obj)):
             return None, "对象不在当前处理范围"
+        if obj.get("kind") == "shape" and obj.get("has_text_frame"):
+            return obj, None  # v0.7：给没有文字的形状（色块、箭头）加字
         if obj.get("kind") not in ("text", "table_cell", "smartart_node"):
             return None, "该对象没有可编辑文本"
         return obj, None
@@ -569,12 +759,39 @@ class _DeckView:
         if edits.parse_cell_id(shape_id):
             return None, "表格单元格不能删除"
         obj = self.object_by_id.get(shape_id)
+        if obj is not None and obj.get("kind") == "shape" and not obj.get("grouped") and obj.get("deletable"):
+            # v0.7：没有文字的形状（色块、箭头、线条）也在 objects 里（kind=shape），同样可删；
+            # 仍然只放行普通形状与线条（XML 标签 sp / cxnSp），媒体、嵌入对象不在此列。
+            elem = self.element_by_id.get(shape_id)
+            if elem is None or elem.get("tag") in ("sp", "cxnSp"):
+                if not self.is_scoped(_slide_index_of(obj)):
+                    return None, "对象不在当前处理范围"
+                return obj, None
         if obj is None:
+            # v0.7：没有文字的形状（色块、箭头、线条）只出现在 elements 里。允许删除非组合的
+            # 普通形状与线条，否则画出来的东西删不掉；图片、嵌入对象、媒体、表格仍不可删。
+            elem = self.element_by_id.get(shape_id)
+            if (
+                elem is not None
+                and elem.get("tag") in ("sp", "cxnSp")
+                and not elem.get("grouped")
+            ):
+                if not self.is_scoped(_slide_index_of(elem)):
+                    return None, "对象不在当前处理范围"
+                return {
+                    "shape_id": shape_id,
+                    "shape_name": elem.get("name"),
+                    "kind": elem.get("kind"),
+                    "slide_index": _slide_index_of(elem),
+                    "text": "",
+                    "grouped": False,
+                    "deletable": True,
+                }, None
             return None, "对象不存在"
         if not self.is_scoped(_slide_index_of(obj)):
             return None, "对象不在当前处理范围"
         if obj.get("kind") != "text" or obj.get("grouped") or not obj.get("deletable"):
-            return None, "只能删除非分组的普通文本对象"
+            return None, "只能删除非分组的普通文本对象、形状或线条"
         return obj, None
 
     def inspect(self, shape_id: str) -> Dict[str, Any]:
@@ -620,6 +837,87 @@ class _DeckView:
         if target is not None and target.get("empty_cell"):
             return _object_detail(target)
         return {"shape_id": shape_id, "error": error or "对象不存在"}
+
+    def _xml_presentation(self):
+        """v0.7 inspect_xml 用：惰性打开文稿文件（仅首次调用）；没传路径或读不了返回 None。"""
+        if self._xml_prs is None:
+            if not self.pptx_path:
+                return None
+            try:
+                from pptx import Presentation
+
+                self._xml_prs = Presentation(str(self.pptx_path))
+            except Exception:  # noqa: BLE001 — 文件缺失/损坏：报不可用，异常文本可能带路径不外露
+                self._xml_prs = False
+        return self._xml_prs or None
+
+    def inspect_xml(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """v0.7：原始 OOXML 观察（只读）。
+
+        {"shape_id": "s0_id2"} → 该对象的元素 XML：组本身与组内子对象都按 parser 的
+        s{n}_id{m} 命名、用 edits.find_shape 递归解析；单元格给 a:tc、表格给 graphicFrame、
+        SmartArt 节点给其 graphicFrame；{"slide_index": 3} → 整页 XML。XML 截断到
+        MAX_XML_CHARS 并标 truncated；观察结果不含任何文件路径。
+        """
+        shape_id = str(args.get("shape_id") or args.get("target_id") or args.get("id") or "").strip()
+        slide_raw = args.get("slide_index")
+        if not shape_id and slide_raw is None:
+            return {"error": "inspect_xml 需要 shape_id（看某个对象）或 slide_index（看整页，0-based）"}
+        prs = self._xml_presentation()
+        if prs is None:
+            return {
+                "error": "inspect_xml 暂不可用：未接入文稿文件" + ("（文件无法读取）" if self.pptx_path else ""),
+                "hint": "请改用 inspect_shapes / read_slides 获取信息，不要重复调用 inspect_xml",
+            }
+        if not shape_id:
+            index = _as_int(slide_raw)
+            if index is None or not self.is_scoped(index):
+                return {"error": "slide_index 不在当前处理范围", "available": self.scope_slides}
+            if index >= len(prs.slides):
+                return {"error": "页码超出范围，请重新 read_slides", "total_slides": len(prs.slides)}
+            xml = prs.slides[index]._element.xml
+            return {
+                "slide_index": index,
+                "page": index + 1,
+                "xml": xml[:MAX_XML_CHARS],
+                "truncated": len(xml) > MAX_XML_CHARS,
+            }
+        detail = self.inspect(shape_id)
+        if detail.get("error"):
+            return {"shape_id": shape_id, "error": detail["error"]}
+        prefix = re.match(r"^s(\d+)_", shape_id)
+        slide_index = _as_int(detail.get("slide_index"))
+        if slide_index is None and prefix:
+            slide_index = int(prefix.group(1))
+        if slide_index is None or not self.is_scoped(slide_index):
+            return {"shape_id": shape_id, "error": "对象不在当前处理范围"}
+        if slide_index >= len(prs.slides):
+            return {"shape_id": shape_id, "error": "页码超出范围，请重新 read_slides"}
+        slide = prs.slides[slide_index]
+        cell_ref = edits.parse_cell_id(shape_id)
+        node_match = edits.SMARTART_NODE_ID_RE.fullmatch(shape_id)
+        element = None
+        if cell_ref:
+            cell = edits.find_table_cell(slide, shape_id)
+            element = cell._tc if cell is not None else None
+        else:
+            # find_shape 与 edit 同一套解析：s{n}_id{m} 递归进组，s{n}_sh{k} 按序号
+            shape = edits.find_shape(slide, node_match.group(1) if node_match else shape_id)
+            element = shape._element if shape is not None else None
+        if element is None:
+            return {"shape_id": shape_id, "error": "对象不存在，请先 read_slides / inspect_shapes 确认"}
+        xml = element.xml
+        kind = detail.get("kind") or ("table" if self.table_by_id.get(shape_id) else None)
+        return {
+            "shape_id": shape_id,
+            "slide_index": slide_index,
+            "page": slide_index + 1,
+            "name": detail.get("shape_name") or detail.get("name"),
+            "kind": kind,
+            "bbox_emu": detail.get("bbox_emu"),
+            "xml": xml[:MAX_XML_CHARS],
+            "truncated": len(xml) > MAX_XML_CHARS,
+        }
 
 
 def _tool_outline(view: _DeckView) -> Dict[str, Any]:
@@ -882,6 +1180,11 @@ def _tool_inspect_shapes(view: _DeckView, args: Dict[str, Any]) -> Dict[str, Any
     return result
 
 
+def _tool_inspect_xml(view: _DeckView, args: Dict[str, Any]) -> Dict[str, Any]:
+    """原始 OOXML（v0.7）：与 inspect_shapes 同一条读工具路径，只多一次惰性开文件。"""
+    return view.inspect_xml(args)
+
+
 def _dispatch_tool(action: str, args: Dict[str, Any], view: _DeckView) -> Dict[str, Any]:
     if action == "outline":
         return _tool_outline(view)
@@ -895,6 +1198,8 @@ def _dispatch_tool(action: str, args: Dict[str, Any], view: _DeckView) -> Dict[s
         return _tool_inspect_shapes(view, args)
     if action == "read_notes":
         return _tool_read_notes(view, args)
+    if action == "inspect_xml":
+        return _tool_inspect_xml(view, args)
     return {"error": f"未知工具：{action}"}
 
 
@@ -933,6 +1238,7 @@ class _OperationStore:
         self.geometry_targets: set = set()
         self.add_keys: set = set()
         self.slide_keys: set = set()
+        self.outline_keys: set = set()   # v0.7 add_outline_slides：(after_slide, cover, outline)
         self.deleted_slides: set = set()
         self.v03_keys: set = set()
 
@@ -1384,6 +1690,70 @@ class _OperationStore:
                 return f"第 {slide + 1} 页已在本批操作中删除（已删除）"
             return None
 
+        if action == "add_outline_slides":
+            # v0.7：按 Markdown 大纲批量生成页面（幻灯片级操作：之后对象 id 全量重编号）
+            label = "after_slide 必须是 0-based 整数页码，或 null（追加到末尾）"
+            after_raw = raw.get("after_slide")
+            after: Optional[int] = None
+            if after_raw is not None and not (isinstance(after_raw, str) and not after_raw.strip()):
+                if isinstance(after_raw, bool) or (isinstance(after_raw, float) and not after_raw.is_integer()):
+                    return None, label
+                after = _as_int(after_raw)
+                if after is None:
+                    return None, label
+                if after < 0 or after >= total:
+                    return None, f"after_slide 必须在 0..{total - 1}（null 表示追加到末尾）"
+                if not self.view.is_scoped(after):
+                    return None, "after_slide 不在当前处理范围"
+                deleted_reason = _deleted_reason(after)
+                if deleted_reason:
+                    return None, deleted_reason
+            cover_raw = raw.get("cover")
+            cover = True
+            if cover_raw is not None:
+                cover = cover_raw if isinstance(cover_raw, bool) else _as_bool(cover_raw)
+                if cover is None:
+                    return None, "cover 必须是布尔值（true/false：首页是否按封面版式生成）"
+            markdown = raw.get("outline")
+            if not isinstance(markdown, str) or not markdown.strip():
+                return None, (
+                    "add_outline_slides 需要 outline（Markdown 大纲：# / ## / ### 标题各起一页，"
+                    "- 要点，> 备注）"
+                )
+            if len(markdown) > edits.MAX_OUTLINE_CHARS:
+                return None, f"outline 过长（最多 {edits.MAX_OUTLINE_CHARS} 字符，收到 {len(markdown)}）"
+            try:
+                # 与 edits 层同一解析器：大纲在这里就不合法时，模型立刻拿到原因
+                spec = outline.parse_outline(markdown)
+            except ValueError as exc:
+                return None, _engine_reason(exc, "parse_outline")
+            if len(spec) > edits.MAX_OUTLINE_SLIDES:
+                return None, (
+                    f"outline 页数过多（最多 {edits.MAX_OUTLINE_SLIDES} 页，收到 {len(spec)} 页），"
+                    "请拆分后分批生成"
+                )
+            key = (after, cover, markdown)
+            if key in self.outline_keys:
+                return None, "已提交过相同的幻灯片级操作"
+            self.outline_keys.add(key)
+            where = "追加到末尾" if after is None else f"插在第 {after + 1} 页之后"
+            return {
+                "id": f"op{len(self.ops) + 1}",
+                "source": "agent",
+                "action": action,
+                # 整份文稿级（与 set_sections 一致不带页码）：其后页序整体后移
+                "slide_index": None,
+                "after_slide": after,
+                "cover": cover,
+                "outline": markdown,
+                "before": None,
+                "description": self._description(raw, f"按大纲生成 {len(spec)} 页（{where}）"),
+                "meta": {
+                    "slide_index": None, "kind": "outline", "pages": len(spec),
+                    "after_slide": after, "cover": cover,
+                },
+            }, None
+
         if action == "duplicate_slide":
             source = _slide_number("source_slide", "source", "slide_index", "slide")
             if source is None:
@@ -1529,6 +1899,487 @@ class _OperationStore:
             return entry, slide_index, None
         return None, None, "对象不存在，请先 read_slides / inspect_shapes 确认"
 
+    # ---------- v0.7：段落排版 / 文本框自适应 的参数校验（镜像 text_layout 引擎规则） ----------
+
+    _PARAGRAPH_FORMAT_KEYS = ("line_spacing", "line_spacing_pt", "space_before_pt",
+                              "space_after_pt", "bullet", "indent_level")
+    _TEXT_FIT_MARGINS = ("left", "top", "right", "bottom")
+
+    def _paragraph_format_args(
+        self, merged: Dict[str, Any]
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        args: Dict[str, Any] = {}
+        paragraphs = merged.get("paragraphs")
+        if paragraphs is not None:
+            if not isinstance(paragraphs, list) or not paragraphs:
+                return None, "paragraphs 必须是非空整数列表（0-based 段落序号；省略表示全部段落）"
+            checked: List[int] = []
+            for index in paragraphs:
+                if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+                    return None, f"paragraphs 的段落序号必须是非负整数（收到 {index!r}）"
+                if index not in checked:
+                    checked.append(index)
+            args["paragraphs"] = checked[:200]
+        if merged.get("line_spacing") is not None and merged.get("line_spacing_pt") is not None:
+            return None, "line_spacing 与 line_spacing_pt 只能二选一"
+        for name, low, high, unit in (
+            ("line_spacing", 0.5, 5.0, " 倍"), ("line_spacing_pt", 1, 400, "pt"),
+            ("space_before_pt", 0, 400, "pt"), ("space_after_pt", 0, 400, "pt"),
+        ):
+            if merged.get(name) is None:
+                continue
+            value = _finite_float(merged.get(name))
+            if value is None:
+                return None, f"{name} 必须是数字（收到 {merged.get(name)!r}）"
+            if value < low or value > high:
+                return None, f"{name} 超出范围 {low:g}–{high:g}{unit}（收到 {merged.get(name)!r}）"
+            args[name] = int(value) if value.is_integer() else value  # 6.0 → 6，卡片/去重键稳定
+        bullet_raw = merged.get("bullet")
+        if bullet_raw is not None:
+            bullet = str(bullet_raw).strip().lower()
+            if bullet not in ("on", "off"):
+                return None, 'bullet 只能是 "on" / "off"（开/关项目符号）'
+            args["bullet"] = bullet
+        char_raw = merged.get("bullet_char")
+        if char_raw is not None:
+            if args.get("bullet") != "on":
+                return None, 'bullet_char 必须与 bullet="on" 搭配使用'
+            if not isinstance(char_raw, str) or len(char_raw) != 1 or ord(char_raw) > 0xFFFF:
+                return None, f"bullet_char 必须是单个字符（收到 {char_raw!r}）"
+            args["bullet_char"] = char_raw
+        level_raw = merged.get("indent_level")
+        if level_raw is not None:
+            if isinstance(level_raw, bool) or not isinstance(level_raw, int):
+                text = level_raw.strip() if isinstance(level_raw, str) else ""
+                if not text.isdigit():
+                    return None, f"indent_level 必须是 0–8 的整数（收到 {level_raw!r}）"
+                level_raw = int(text)
+            if not 0 <= level_raw <= 8:
+                return None, f"indent_level 必须是 0–8 的整数（收到 {level_raw!r}）"
+            args["indent_level"] = level_raw
+        if not any(key in args for key in self._PARAGRAPH_FORMAT_KEYS):
+            return None, (
+                "paragraph_format 至少提供一个格式参数（line_spacing / line_spacing_pt / "
+                "space_before_pt / space_after_pt / bullet / indent_level）"
+            )
+        return args, None
+
+    def _text_fit_args(
+        self, merged: Dict[str, Any]
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        args: Dict[str, Any] = {}
+        if merged.get("autofit") is not None:
+            autofit = str(merged.get("autofit")).strip().lower()
+            if autofit not in ("none", "shrink", "resize"):
+                return None, 'autofit 只能是 "none" / "shrink" / "resize"（不自适应 / 缩小文字适配 / 形状随文字调整）'
+            args["autofit"] = autofit
+        if merged.get("word_wrap") is not None:
+            wrap_raw = merged.get("word_wrap")
+            wrap = wrap_raw if isinstance(wrap_raw, bool) else _as_bool(wrap_raw)
+            if wrap is None:
+                return None, f"word_wrap 必须是布尔值（true/false，收到 {wrap_raw!r}）"
+            args["word_wrap"] = wrap
+        if merged.get("anchor") is not None:
+            anchor = str(merged.get("anchor")).strip().lower()
+            if anchor not in ("top", "middle", "bottom"):
+                return None, 'anchor 只能是 "top" / "middle" / "bottom"（顶对齐 / 垂直居中 / 底对齐）'
+            args["anchor"] = anchor
+        margins_raw = merged.get("margins_pt")
+        if margins_raw is not None:
+            if not isinstance(margins_raw, dict):
+                return None, "margins_pt 必须是对象，键为 left/top/right/bottom（单位 pt，0–400）"
+            margins: Dict[str, float] = {}
+            for key, value in margins_raw.items():
+                if key not in self._TEXT_FIT_MARGINS:
+                    return None, f"margins_pt 含未知键：{key}（只支持 left/top/right/bottom）"
+                if value is None:
+                    continue
+                number = _finite_float(value)
+                if number is None or not 0 <= number <= 400:
+                    return None, f"margins_pt.{key} 必须是 0–400 的数字（pt，收到 {value!r}）"
+                margins[key] = int(number) if number.is_integer() else number
+            if not margins:
+                return None, "margins_pt 为空：至少指定一个方向（left/top/right/bottom）"
+            args["margins_pt"] = margins
+        if not args:
+            return None, "set_text_fit 至少提供一个参数（autofit / word_wrap / anchor / margins_pt）"
+        return args, None
+
+    # ---------- v0.7：形状样式 / 图片 / 表格 / 画形状 / 组合 / 表格转图表 的参数校验（镜像引擎规则） ----------
+    # 嵌套参数（fill / line / shadow / 颜色 / 边框）直接交给引擎自己的解析器：规则零漂移，
+    # 归一后的写法引擎能原样读回；标量参数（范围 / 整数 EMU / 布尔）在这里手写校验。
+
+    _SHAPE_STYLE_KEYS = ("fill", "line", "shadow", "corner_radius", "rotation", "flip_h", "flip_v")
+    _CROP_KEYS = ("left", "top", "right", "bottom")
+    _TABLE_STYLE_KEYS = ("preset", "header_fill", "header_text_color", "body_fill", "band_fill",
+                         "band", "bold_header", "border", "first_col")
+    _LINE_ENDPOINTS = ("x1_emu", "y1_emu", "x2_emu", "y2_emu")
+
+    def _target_slide(self, merged: Dict[str, Any], action: str) -> Tuple[Optional[int], Optional[str]]:
+        """按页定位的操作：slide_index 缺省时单页范围取当前页；必须在处理范围内。"""
+        raw = merged.get("slide_index")
+        if raw is None:
+            if self.view.default_slide is None:
+                return None, f"{action} 需要 slide_index（且在当前处理范围内）"
+            return self.view.default_slide, None
+        index = _as_int(raw)
+        if index is None:
+            return None, f"{action} 的 slide_index 无效（收到 {raw!r}）"
+        if not self.view.is_scoped(index):
+            return None, "slide_index 不在当前处理范围"
+        return index, None
+
+    def _slide_index_mismatch(self, merged: Dict[str, Any], slide_index: int) -> Optional[str]:
+        """按 shape_id 定位的操作：给了 slide_index 就必须与对象所在页一致（edits 层会拒绝不一致）。"""
+        raw = merged.get("slide_index")
+        if raw is None:
+            return None
+        index = _as_int(raw)
+        if index is None:
+            return "slide_index 无效"
+        if index != slide_index:
+            return f"slide_index 与对象所在页不一致（收到 {index}，对象在第 {slide_index} 页，0-based）"
+        return None
+
+    def _emu_bbox(self, raw: Any, label: str) -> Tuple[Optional[Dict[str, int]], Optional[str]]:
+        """{x, y, w, h} 整数 EMU（与 shapes_draw._check_bbox 同规则：w/h > 0，起点在页面内）。"""
+        if not isinstance(raw, dict) or any(key not in raw for key in ("x", "y", "w", "h")):
+            return None, f"{label} 必须是含 x / y / w / h 的对象（整数 EMU）"
+        box: Dict[str, int] = {}
+        for key in ("x", "y", "w", "h"):
+            value = _emu_int(raw.get(key))
+            if value is None:
+                return None, f"{label}.{key} 必须是整数 EMU（收到 {raw.get(key)!r}）"
+            box[key] = value
+        if box["w"] <= 0 or box["h"] <= 0:
+            return None, f"{label} 的 w / h 必须大于 0（收到 w={box['w']}, h={box['h']}）"
+        if not 0 <= box["x"] < self.view.slide_w or not 0 <= box["y"] < self.view.slide_h:
+            return None, (
+                f"{label} 的起点需在页面内（0 ≤ x < {self.view.slide_w}，0 ≤ y < {self.view.slide_h} EMU；"
+                f"收到 x={box['x']}, y={box['y']}）"
+            )
+        return box, None
+
+    def _frac_bbox(self, raw: Any) -> Tuple[Optional[Dict[str, int]], Optional[str]]:
+        """{x, y, w, h} 相对页面的 0–1 小数 → 整数 EMU（与 shapes_draw._frac_to_emu 同一换算）。"""
+        if not isinstance(raw, dict) or any(key not in raw for key in ("x", "y", "w", "h")):
+            return None, "bbox_frac 必须是含 x / y / w / h 的对象（0–1 小数，相对页面宽高）"
+        values: Dict[str, float] = {}
+        for key in ("x", "y", "w", "h"):
+            number = _finite_float(raw.get(key))
+            if number is None or not 0 <= number <= 1:
+                return None, f"bbox_frac.{key} 超出范围 0–1（收到 {raw.get(key)!r}）"
+            values[key] = number
+        if values["w"] <= 0 or values["h"] <= 0:
+            return None, "bbox_frac 的 w / h 必须大于 0"
+        if values["x"] >= 1 or values["y"] >= 1:
+            return None, "bbox_frac 的 x / y 必须小于 1"
+        return {
+            "x": round(values["x"] * self.view.slide_w),
+            "y": round(values["y"] * self.view.slide_h),
+            "w": round(values["w"] * self.view.slide_w),
+            "h": round(values["h"] * self.view.slide_h),
+        }, None
+
+    def _chart_bbox(self, raw: Any) -> Tuple[Optional[Dict[str, int]], Optional[str]]:
+        """chart_from_table 的 bbox_emu（与 chart_build._parse_bbox 同规则：x/y 任意整数，w/h ≥ 1）。"""
+        if not isinstance(raw, dict) or any(key not in raw for key in ("x", "y", "w", "h")):
+            return None, 'bbox_emu 格式错误：需要 {"x", "y", "w", "h"} 四个整数 EMU，w/h > 0'
+        box: Dict[str, int] = {}
+        for key in ("x", "y", "w", "h"):
+            value = _as_int(raw.get(key))
+            if value is None:
+                return None, f"bbox_emu.{key} 必须是整数 EMU（收到 {raw.get(key)!r}）"
+            box[key] = value
+        if box["w"] < 1 or box["h"] < 1:
+            return None, f"bbox_emu 的 w / h 必须是正整数 EMU（收到 w={box['w']}, h={box['h']}）"
+        return box, None
+
+    def _shape_style_args(
+        self, merged: Dict[str, Any], keys: Tuple[str, ...] = None
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """样式参数逐项校验并归一：fill / line / shadow 走 shape_style 的解析器，标量项手写范围校验。"""
+        wanted = self._SHAPE_STYLE_KEYS if keys is None else keys
+        args: Dict[str, Any] = {}
+        for name in ("fill", "line", "shadow"):
+            if name not in wanted or merged.get(name) is None:
+                continue
+            try:
+                raw_value = edits._style_shorthand(name, merged.get(name))
+                if name == "fill":
+                    parsed = shape_style._parse_fill(raw_value, "set_shape_style")
+                elif name == "line":
+                    parsed = shape_style._parse_line(raw_value, "line", "set_shape_style")
+                else:
+                    parsed = shape_style._parse_shadow(raw_value, "set_shape_style")
+            except ValueError as exc:
+                return None, _engine_reason(exc, "set_shape_style")
+            args[name] = _tidy(parsed)
+        for name, low, high, unit in (
+            ("corner_radius", 0.0, 0.5, "，短边占比"), ("rotation", 0.0, 360.0, " 度，顺时针"),
+        ):
+            if name not in wanted or merged.get(name) is None:
+                continue
+            number = _finite_float(merged.get(name))
+            if number is None:
+                return None, f"{name} 必须是数字（收到 {merged.get(name)!r}）"
+            if not low <= number <= high:
+                return None, f"{name} 超出范围 {low:g}–{high:g}{unit}（收到 {merged.get(name)!r}）"
+            args[name] = _tidy(number)
+        for name in ("flip_h", "flip_v"):
+            if name not in wanted or merged.get(name) is None:
+                continue
+            flag = merged.get(name) if isinstance(merged.get(name), bool) else _as_bool(merged.get(name))
+            if flag is None:
+                return None, f"{name} 必须是布尔值（true/false，收到 {merged.get(name)!r}）"
+            args[name] = flag
+        if not args:
+            if wanted == self._SHAPE_STYLE_KEYS:
+                return None, (
+                    "set_shape_style 至少提供一个样式参数（fill / line / shadow / corner_radius / "
+                    "rotation / flip_h / flip_v）"
+                )
+            return None, None
+        return args, None
+
+    def _picture_edit_args(self, merged: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        args: Dict[str, Any] = {}
+        reset = merged.get("reset")
+        if reset is not None:
+            flag = reset if isinstance(reset, bool) else _as_bool(reset)
+            if flag is None:
+                return None, f"reset 必须是布尔值（true/false，收到 {reset!r}）"
+            if flag:
+                args["reset"] = True  # false 是缺省，不写入
+        crop = merged.get("crop")
+        if crop is not None:
+            if not isinstance(crop, dict):
+                return None, "crop 必须是对象，键为 left / top / right / bottom（0–0.95，原图被裁掉的比例）"
+            values: Dict[str, float] = {}
+            for key, value in crop.items():
+                if key not in self._CROP_KEYS:
+                    return None, f"crop 含未知键：{key}（只支持 left / top / right / bottom）"
+                if value is None:
+                    continue
+                number = _finite_float(value)
+                if number is None or not 0 <= number <= picture_edit.MAX_CROP_SIDE:
+                    return None, f"crop.{key} 超出范围 0–{picture_edit.MAX_CROP_SIDE:g}（收到 {value!r}）"
+                values[key] = number
+            if not values:
+                return None, "crop 不能为空：至少指定一条边（left / top / right / bottom）"
+            for first, second, label in (("left", "right", "左右"), ("top", "bottom", "上下")):
+                if first in values and second in values and values[first] + values[second] >= picture_edit.MIN_VISIBLE:
+                    return None, (
+                        f"{label}裁剪合计须小于 {picture_edit.MIN_VISIBLE:g}"
+                        f"（收到 {values[first]:g} + {values[second]:g}）"
+                    )
+            args["crop"] = _tidy(values)
+        rounded = merged.get("rounded")
+        if rounded is not None:
+            number = _finite_float(rounded)
+            if number is None or not 0 <= number <= 0.5:
+                return None, f"rounded 超出范围 0–0.5（短边占比的圆角，0 为直角；收到 {rounded!r}）"
+            args["rounded"] = _tidy(number)
+        border = merged.get("border")
+        if border is not None:
+            try:
+                args["border"] = _tidy(shape_style._parse_line(
+                    edits._style_shorthand("border", border), "border", "edit_picture"
+                ))
+            except ValueError as exc:
+                return None, _engine_reason(exc, "edit_picture")
+        if not args:
+            return None, "edit_picture 至少提供一个修改参数（crop / rounded / border），或 reset=true"
+        return args, None
+
+    def _table_style_args(self, merged: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        args: Dict[str, Any] = {}
+        preset = merged.get("preset")
+        if preset is not None:
+            if not isinstance(preset, str) or preset.strip().lower() not in table_style.TABLE_PRESETS:
+                return None, (
+                    f"preset 不支持：{preset!r}（可选 {'/'.join(table_style.TABLE_PRESETS)}）"
+                )
+            args["preset"] = preset.strip().lower()
+        for name in ("header_fill", "header_text_color", "body_fill", "band_fill"):
+            if merged.get(name) is None:
+                continue
+            try:
+                parsed = table_style._parse_color(edits._colour_shorthand(merged.get(name)), name)
+            except ValueError as exc:
+                return None, _engine_reason(exc, "style_table")
+            # {"type": "none"} 引擎读不回去（它只认字符串 "none" 或 {"none": true}）→ 统一写成 "none"
+            args[name] = "none" if parsed == {"type": "none"} else _tidy(parsed)
+        if merged.get("border") is not None:
+            try:
+                args["border"] = _tidy(table_style._parse_border(merged.get("border"), "border"))
+            except ValueError as exc:
+                return None, _engine_reason(exc, "style_table")
+        for name in ("band", "bold_header", "first_col"):
+            if merged.get(name) is None:
+                continue
+            flag = merged.get(name) if isinstance(merged.get(name), bool) else _as_bool(merged.get(name))
+            if flag is None:
+                return None, f"{name} 必须是布尔值（true/false，收到 {merged.get(name)!r}）"
+            args[name] = flag
+        if not args:
+            return None, (
+                "table_style 至少提供一个参数（preset 或 header_fill / header_text_color / body_fill / "
+                "band_fill / band / bold_header / border / first_col）"
+            )
+        return args, None
+
+    def _name_arg(self, merged: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+        """可选的对象名：非空字符串，≤100 字符；返回 (name, error)，缺省 (None, None)。"""
+        name = merged.get("name")
+        if name is None:
+            return None, None
+        if not isinstance(name, str) or not name.strip():
+            return None, "name 必须是非空字符串"
+        if len(name) > 100:
+            return None, "name 过长（最多 100 字符）"
+        return name.strip(), None
+
+    def _line_args(self, merged: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        args: Dict[str, Any] = {}
+        bbox = merged.get("bbox_emu")
+        bbox = bbox if isinstance(bbox, dict) else {}
+        for name in self._LINE_ENDPOINTS:
+            value = merged.get(name)
+            if value is None:
+                # 外框写法：没给端点时按左上 → 右下的对角线画（与 edits 层同一约定）
+                if name == "x1_emu":
+                    value = bbox.get("x")
+                elif name == "y1_emu":
+                    value = bbox.get("y")
+                elif name == "x2_emu":
+                    value = None if bbox.get("x") is None or bbox.get("w") is None else bbox["x"] + bbox["w"]
+                else:
+                    value = None if bbox.get("y") is None or bbox.get("h") is None else bbox["y"] + bbox["h"]
+            if value is None:
+                return None, (
+                    f"add_line 需要 {name}（整数 EMU；四个端点都没给时也可用 bbox_emu "
+                    "表示左上 → 右下对角线）"
+                )
+            integer = _emu_int(value)
+            if integer is None:
+                return None, f"{name} 必须是整数 EMU（收到 {value!r}）"
+            args[name] = integer
+        if args["x1_emu"] == args["x2_emu"] and args["y1_emu"] == args["y2_emu"]:
+            return None, "零长度线条无效（起点与终点重合）"
+        color = merged.get("color")
+        if color is not None and not (isinstance(color, str) and not color.strip()):
+            if not isinstance(color, str):
+                return None, f"color 格式无效：{color!r}（需为 RRGGBB 十六进制，可带 #）"
+            try:
+                args["color"] = shapes_draw._hex_color(color, "add_line")
+            except ValueError as exc:
+                return None, _engine_reason(exc, "add_line")
+        width = merged.get("width_pt")
+        if width is not None:
+            number = _finite_float(width)
+            if number is None or not 0 <= number <= 100:
+                return None, f"width_pt 超出范围 0–100（pt，收到 {width!r}）"
+            args["width_pt"] = _tidy(number)
+        for name in ("dash", "head", "tail"):
+            value = merged.get(name)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                return None, f"{name} 必须是字符串（收到 {value!r}）"
+            text = value.strip().lower()
+            if name == "dash":
+                hit = shapes_draw._DASH_LOOKUP.get(text)
+                if hit is None:
+                    return None, f"dash 虚线样式无效：{value!r}（可用 {shapes_draw._DASH_MENU}）"
+                args["dash"] = _LINE_DASH_NAMES[hit]
+            else:
+                hit = shapes_draw._ARROW_LOOKUP.get(text)
+                if hit is None:
+                    return None, f"{name} 箭头样式无效：{value!r}（可用 {shapes_draw._ARROW_MENU}）"
+                args[name] = hit
+        return args, None
+
+    def _chart_type_arg(self, merged: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+        """chart_type → 规范名（中文别名归一；与 add_chart 同一张表，_add_native_chart 认的就是这些）。"""
+        raw_type = str(merged.get("chart_type") or merged.get("type") or "").strip().lower()
+        chart_enum = edits._CHART_TYPE_ALIASES.get(raw_type)
+        if chart_enum is None:
+            return None, (
+                f"chart_type 不支持：{raw_type or '空'}"
+                "（可选 column/bar/bar_h/line/pie/area/doughnut，即柱状/条形/折线/饼/面积/环形图）"
+            )
+        return next(
+            name for name in _CANONICAL_CHART_TYPES if edits._CHART_TYPE_ALIASES[name] == chart_enum
+        ), None
+
+    def _pages_selector(
+        self, merged: Dict[str, Any], action: str, *, allow_all: bool = True, default_current: bool = False
+    ):
+        """pages（1 起始页码选择器）→ (0-based 索引, 写进 op 的值, 错误)。
+
+        写进 op 的值：整份为 "all"，否则是归一后的选择器字符串。all 只在整份范围下允许
+        （范围外的页不能改，窄范围下给 all 直接提示需要整份范围）；选中的页都必须在处理范围内。
+        """
+        pages = merged.get("pages")
+        if isinstance(pages, bool):
+            return None, None, f"{action} 的 pages 无效（收到 {pages!r}）"
+        if pages is None or (isinstance(pages, str) and not pages.strip()):
+            if default_current and self.view.default_slide is not None:
+                return [self.view.default_slide], str(self.view.default_slide + 1), None
+            return None, None, f"{action} 需要 pages（1 起始页码，如 2 / 3-5 / 1,3；全部页面写 all）"
+        if isinstance(pages, str) and pages.strip().lower() in ("all", "*", "全部"):
+            if not allow_all:
+                return None, None, f"{action} 不能作用于全部页面（all）；请用 pages 指定具体页码"
+            if len(self.view.scope_slides) < self.view.total_slides:
+                return None, None, _DECK_SCOPE_HINT
+            return list(range(self.view.total_slides)), "all", None
+        if isinstance(pages, int):
+            pages = [pages]
+        try:
+            indices = edits.parse_slide_spec(pages, self.view.total_slides)
+        except edits.PatchError as exc:
+            return None, None, str(exc)
+        out_of_scope = [str(index + 1) for index in indices if not self.view.is_scoped(index)]
+        if out_of_scope:
+            return None, None, f"页 {', '.join(out_of_scope)} 不在当前处理范围"
+        # 列表写法归一成字符串选择器（去重键可哈希，apply 侧 parse_slide_spec 两种都认）
+        shown = pages.strip() if isinstance(pages, str) else ",".join(str(number) for number in pages)
+        return indices, shown, None
+
+    def _props_args(self, merged: Dict[str, Any]) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+        """文档属性：字段可平铺也可收在 props 对象里；字段名与别名跟 edits._PROPS_FIELD_ALIASES 一致。"""
+        nested_raw = merged.get("props")
+        if nested_raw is not None and not isinstance(nested_raw, dict):
+            return None, 'props 必须是对象（如 {"title": "季度汇报", "author": "张三"}）'
+        nested = nested_raw or {}
+        if "props" in nested:
+            return None, "props 不能再嵌套 props"
+        source = {**{key: value for key, value in merged.items() if key != "props"}, **nested}
+        props: Dict[str, str] = {}
+        for key, value in source.items():
+            if key in edits._PROPS_META_KEYS:
+                continue
+            field = edits._PROPS_FIELD_ALIASES.get(str(key).strip().lower()) or \
+                edits._PROPS_FIELD_ALIASES.get(str(key).strip())
+            if field is None:
+                return None, f"未知属性 {key}（支持：{', '.join(edits._PROPS_FIELDS)}）"
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple)):
+                value = ", ".join(str(item).strip() for item in value)
+            if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+                return None, f"{field} 必须是字符串（收到 {value!r}）"
+            text = str(value).strip()
+            if len(text) > MAX_PROP_CHARS:
+                return None, f"{field} 过长（最多 {MAX_PROP_CHARS} 字符）"
+            props[field] = text
+        if not props:
+            return None, (
+                f"edit_props 需要至少一个字段（{', '.join(edits._PROPS_FIELDS)}；字段可平铺也可放在 props 对象里）"
+            )
+        return props, None
+
     def _v03_op(
         self, raw: Dict[str, Any], action: str
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -1560,6 +2411,20 @@ class _OperationStore:
             "edit_props": "改文档属性",
             "set_alt_text": "设置替代文本",
             "fix_issues": "自动修复问题",
+            # v0.7
+            "add_chart": "插入原生图表",
+            "paragraph_format": "调整段落排版",
+            "set_text_fit": "调整文本框自适应",
+            "set_sections": "设置分节",
+            # v0.7：形状样式 / 图片编辑 / 表格样式 / 画形状与线条 / 组合 / 表格转图表
+            "set_shape_style": "设置形状样式",
+            "edit_picture": "编辑图片",
+            "table_style": "设置表格样式",
+            "add_shape": "插入形状",
+            "add_line": "插入线条",
+            "group_objects": "组合对象",
+            "ungroup": "取消组合",
+            "chart_from_table": "表格转图表",
         }
         op: Dict[str, Any] = {
             "id": f"op{len(self.ops) + 1}",
@@ -1596,7 +2461,17 @@ class _OperationStore:
             op["shape_id"] = shape_id
             op["slide_index"] = slide_index
             op["meta"] = {"slide_index": slide_index, "kind": "picture"}
-            return self._finish_v03_op(op, raw, merged)
+            if merged.get("all_occurrences") is not None:
+                # v0.7 #4：换 logo——全稿同一张图片（含版式/母版）一并替换；缺省 false 不写入
+                flag = _as_bool(merged.get("all_occurrences"))
+                if flag is None:
+                    return None, "all_occurrences 必须是布尔值（true/false）"
+                if flag:
+                    op["all_occurrences"] = True
+                    op["meta"]["all_occurrences"] = True
+            return self._finish_v03_op(
+                op, raw, merged, extra=("all_occurrences", bool(op.get("all_occurrences")))
+            )
 
         if action in ("font_unify", "replace_text", "font_scale"):
             slide_index, scope_label, scope_error = self._v03_scope(merged)
@@ -1999,6 +2874,610 @@ class _OperationStore:
                 op["meta"] = {"kind": "recolor", "colors": len(op["mapping"])}
             return self._finish_v03_op(op, raw, merged)
 
+        # ---------- v0.7：原生图表创建 / 段落排版 / 文本框自适应 / 分节 ----------
+
+        if action == "add_chart":
+            slide_raw = _as_int(merged.get("slide_index"))
+            if slide_raw is None or not self.view.is_scoped(slide_raw):
+                return None, "add_chart 需要 slide_index（且在当前处理范围内）"
+            raw_type = str(merged.get("chart_type") or merged.get("kind") or merged.get("type") or "").strip().lower()
+            chart_enum = edits._CHART_TYPE_ALIASES.get(raw_type)
+            if chart_enum is None:
+                return None, (
+                    f"chart_type 不支持：{raw_type or '空'}"
+                    "（可选 column/bar/bar_h/line/pie/area/doughnut，即柱状/条形/折线/饼/面积/环形图）"
+                )
+            # 中文别名归一到规范名，卡片与去重键稳定
+            chart_type = next(
+                name for name in _CANONICAL_CHART_TYPES if edits._CHART_TYPE_ALIASES[name] == chart_enum
+            )
+            categories_raw = merged.get("categories")
+            if not isinstance(categories_raw, list) or not categories_raw:
+                return None, "add_chart 需要 categories 列表（如 ['Q1','Q2']）"
+            if len(categories_raw) > edits.MAX_CHART_POINTS:
+                return None, f"categories 过多（最多 {edits.MAX_CHART_POINTS} 个）"
+            categories = []
+            for item in categories_raw:
+                if isinstance(item, (dict, list, bool)) or item is None or not str(item).strip():
+                    return None, f"categories 每项必须是字符串（类目名，收到 {item!r}）"
+                categories.append(str(item).strip())
+            series_raw = merged.get("series")
+            if not isinstance(series_raw, list) or not series_raw:
+                return None, 'add_chart 需要 series 列表（如 [{"name":"营收","values":[1,2]}]）'
+            if len(series_raw) > edits.MAX_CHART_SERIES:
+                return None, f"series 过多（最多 {edits.MAX_CHART_SERIES} 个）"
+            if chart_enum in (edits._CHART_TYPE_ALIASES["pie"], edits._CHART_TYPE_ALIASES["doughnut"]) and len(series_raw) > 1:
+                return None, "饼图/环形图只支持一个 series（多余系列不会被渲染）"
+            series: List[Dict[str, Any]] = []
+            for position, item in enumerate(series_raw, start=1):
+                if not isinstance(item, dict):
+                    return None, "series 每项需要是对象（name/values）"
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    return None, f"series 第 {position} 项缺少 name"
+                values_raw = item.get("values")
+                if not isinstance(values_raw, list) or not values_raw:
+                    return None, f"series「{name}」缺少 values 数值列表"
+                values: List[Any] = []
+                for value in values_raw:
+                    number = _finite_float(value)
+                    if number is None:
+                        return None, f"series「{name}」的 values 必须是数值列表（收到 {value!r}）"
+                    values.append(int(number) if number.is_integer() else number)
+                if len(values) != len(categories):
+                    return None, f"series「{name}」的值数量（{len(values)}）与类目数量（{len(categories)}）不一致"
+                series.append({"name": name, "values": values})
+            title = str(merged.get("title") or "").strip()
+            if len(title) > 200:
+                return None, "title 过长（最多 200 字符）"
+            bbox, bbox_error = (None, None)
+            if merged.get("bbox_emu") is not None:
+                bbox, bbox_error = self._norm_bbox(merged.get("bbox_emu"), None)
+                if bbox is None:
+                    return None, bbox_error
+            op["slide_index"] = slide_raw
+            op["chart_type"] = chart_type
+            op["categories"] = categories
+            op["series"] = series
+            if title:
+                op["title"] = title
+            if bbox:
+                op["bbox_emu"] = bbox
+            if merged.get("legend") is not None:
+                legend = _as_bool(merged.get("legend"))
+                if legend is None:
+                    return None, "legend 必须是布尔值（true/false）"
+                op["legend"] = legend
+            op["meta"] = {
+                "slide_index": slide_raw, "kind": "chart", "chart_type": chart_type,
+                "series": len(series), "categories": len(categories),
+            }
+            if bbox:
+                op["meta"]["bbox_emu"] = bbox
+            return self._finish_v03_op(op, raw, merged, extra=("chart_type", chart_type))
+
+        if action == "paragraph_format":
+            shape_id = str(raw.get("shape_id") or raw.get("target_id") or raw.get("id") or "").strip()
+            if not shape_id:
+                return None, "paragraph_format 缺少 shape_id"
+            # 与 edit 同一套解析：普通文本形状 / 组内子形状 / 表格单元格；SmartArt 节点没有 TextFrame
+            entry, error = self.view.resolve_text_target(shape_id)
+            if entry is None:
+                return None, error
+            if entry.get("kind") == "smartart_node":
+                return None, "paragraph_format 不支持 SmartArt 节点（没有可直接排版的文本框）"
+            slide_index = _slide_index_of(entry)
+            if not self.view.is_scoped(slide_index):
+                return None, "对象不在当前处理范围"
+            args, args_error = self._paragraph_format_args(merged)
+            if args is None:
+                return None, args_error
+            op["shape_id"] = shape_id
+            op["slide_index"] = slide_index
+            op.update(args)
+            op["meta"] = {"slide_index": slide_index, "kind": entry.get("kind"), **args}
+            if entry.get("kind") == "table_cell":
+                op["table_shape_id"] = entry.get("table_shape_id")
+                op["row"] = entry.get("row")
+                op["col"] = entry.get("col")
+            return self._finish_v03_op(
+                op, raw, merged,
+                extra=("paragraph_format", json.dumps(args, ensure_ascii=False, sort_keys=True)),
+            )
+
+        if action == "set_text_fit":
+            shape_id = str(raw.get("shape_id") or raw.get("target_id") or raw.get("id") or "").strip()
+            if not shape_id:
+                return None, "set_text_fit 缺少 shape_id"
+            if edits.parse_cell_id(shape_id):
+                return None, (
+                    "set_text_fit 不支持表格单元格（表格的垂直对齐/内边距由单元格属性决定）；请对普通文本形状使用"
+                )
+            # 空文本框（v0.7 起是 kind=shape 的对象）也允许：先定自适应再填字是常见顺序
+            entry, slide_index, error = self._v03_resolve(shape_id)
+            if error:
+                return None, error
+            kind = str(entry.get("kind") or "")
+            if kind == "shape" and entry.get("has_text_frame"):
+                kind = "text"
+            if kind != "text":
+                return None, "set_text_fit 只能作用于带文本框的形状；请用 inspect_shapes 确认 shape_id"
+            args, args_error = self._text_fit_args(merged)
+            if args is None:
+                return None, args_error
+            op["shape_id"] = shape_id
+            op["slide_index"] = slide_index
+            op.update(args)
+            op["meta"] = {
+                "slide_index": slide_index, "kind": "text",
+                "shape_name": entry.get("shape_name") or entry.get("name"), **args,
+            }
+            return self._finish_v03_op(
+                op, raw, merged, extra=("text_fit", json.dumps(args, ensure_ascii=False, sort_keys=True))
+            )
+
+        if action == "set_sections":
+            slide_index, scope_label, scope_error = self._v03_scope(merged, deck_only=True)
+            if scope_error:
+                return None, scope_error
+            op["slide_index"] = slide_index  # 整份范围：None（与 font_unify 等 deck 操作一致）
+            op["scope"] = scope_label
+            sections_raw = merged.get("sections")
+            try:
+                normalized = edits._normalize_sections(sections_raw, self.view.total_slides)
+            except edits.PatchError as exc:
+                return None, str(exc)
+            sections_out: List[Dict[str, Any]] = []
+            for (name, _indices), entry in zip(normalized, sections_raw):
+                pages = entry.get("pages")
+                if isinstance(pages, str):
+                    pages = pages.strip() if pages.strip().lower() == "all" else pages
+                else:
+                    pages = list(pages)
+                sections_out.append({"name": name, "pages": pages})
+            if not sections_out:
+                op["description"] = self._description(raw, "取消全部分节")
+            op["sections"] = sections_out
+            op["meta"] = {
+                "kind": "sections", "count": len(sections_out),
+                "names": [section["name"] for section in sections_out],
+            }
+            return self._finish_v03_op(
+                op, raw, merged,
+                extra=("sections", tuple((name, tuple(indices)) for name, indices in normalized)),
+            )
+
+        # ---------- v0.7：形状样式 / 图片编辑 / 表格样式 / 画形状 / 组合 / 表格转图表 ----------
+
+        if action == "set_shape_style":
+            shape_id = str(raw.get("shape_id") or raw.get("target_id") or raw.get("id") or "").strip()
+            if not shape_id:
+                return None, "set_shape_style 缺少 shape_id"
+            # 与 edit 同一套解析：普通形状 / 文本框 / 图片 / 连接符 / 组内子形状
+            entry, slide_index, error = self._v03_resolve(shape_id)
+            if error:
+                return None, error
+            rejected = _style_target_error(entry, shape_id, action)
+            if rejected:
+                return None, rejected
+            error = self._slide_index_mismatch(merged, slide_index)
+            if error:
+                return None, error
+            args, args_error = self._shape_style_args(merged)
+            if args is None:
+                return None, args_error
+            op["shape_id"] = shape_id
+            op["slide_index"] = slide_index
+            op.update(args)
+            op["meta"] = {
+                "slide_index": slide_index, "kind": entry.get("kind"),
+                "shape_name": entry.get("shape_name") or entry.get("name"),
+                "changed_keys": list(args),
+            }
+            return self._finish_v03_op(op, raw, merged, extra=("shape_style", _json_key(args)))
+
+        if action == "edit_picture":
+            shape_id = str(raw.get("shape_id") or raw.get("target_id") or raw.get("id") or "").strip()
+            if not shape_id:
+                return None, "edit_picture 缺少 shape_id"
+            entry, slide_index, error = self._v03_resolve(shape_id)
+            if error:
+                return None, error
+            if str(entry.get("kind")) != "picture":
+                return None, "edit_picture 只能作用于图片对象；请用 inspect_shapes 确认 shape_id（kind=picture）"
+            error = self._slide_index_mismatch(merged, slide_index)
+            if error:
+                return None, error
+            args, args_error = self._picture_edit_args(merged)
+            if args is None:
+                return None, args_error
+            op["shape_id"] = shape_id
+            op["slide_index"] = slide_index
+            op.update(args)
+            op["meta"] = {
+                "slide_index": slide_index, "kind": "picture",
+                "shape_name": entry.get("shape_name") or entry.get("name"), **args,
+            }
+            return self._finish_v03_op(op, raw, merged, extra=("picture_edit", _json_key(args)))
+
+        if action == "table_style":
+            shape_id = str(
+                raw.get("shape_id") or raw.get("table_shape_id") or raw.get("target_id") or ""
+            ).strip()
+            if not shape_id:
+                return None, "table_style 缺少 shape_id（表格对象 id，如 s3_id5；单元格 id 也可以）"
+            cell_ref = edits.parse_cell_id(shape_id)
+            table_id = cell_ref[0] if cell_ref else shape_id
+            table = self.view.table_by_id.get(table_id)
+            if table is None:
+                if table_id in self.view.object_by_id or table_id in self.view.element_by_id:
+                    return None, "table_style 只能作用于表格对象；请用 read_slides / read_table 找到表格 shape_id"
+                return None, "表格不存在，请先 read_slides 或 read_table 确认"
+            slide_index = _slide_index_of(table)
+            if not self.view.is_scoped(slide_index):
+                return None, "表格不在当前处理范围"
+            error = self._slide_index_mismatch(merged, slide_index)
+            if error:
+                return None, error
+            args, args_error = self._table_style_args(merged)
+            if args is None:
+                return None, args_error
+            op["shape_id"] = table_id
+            op["slide_index"] = slide_index
+            op.update(args)
+            op["meta"] = {
+                "slide_index": slide_index, "kind": "table", "shape_name": table.get("name"), **args,
+            }
+            return self._finish_v03_op(op, raw, merged, extra=("table_style", _json_key(args)))
+
+        if action == "add_shape":
+            slide_index, slide_error = self._target_slide(merged, action)
+            if slide_error:
+                return None, slide_error
+            try:
+                _mso, prst = shapes_draw._resolve_kind(merged.get("kind"))
+            except ValueError as exc:
+                return None, _engine_reason(exc, "add_shape")
+            has_emu = merged.get("bbox_emu") is not None
+            has_frac = merged.get("bbox_frac") is not None
+            if has_emu == has_frac:
+                return None, "bbox_emu 与 bbox_frac 必须且只能提供一个（整数 EMU 坐标 / 相对页面的 0–1 小数）"
+            if has_frac:
+                bbox, bbox_error = self._frac_bbox(merged.get("bbox_frac"))
+            else:
+                bbox, bbox_error = self._emu_bbox(merged.get("bbox_emu"), "bbox_emu")
+            if bbox is None:
+                return None, bbox_error
+            args: Dict[str, Any] = {
+                "kind": _SHAPE_PRST_NAMES.get(prst) or str(merged.get("kind")).strip(),
+                "bbox_emu": bbox,
+            }
+            text = merged.get("text")
+            if text is not None and not (isinstance(text, str) and not text.strip()):
+                if not isinstance(text, str):
+                    return None, f"text 必须是字符串（收到 {text!r}）"
+                if len(text) > 2000:
+                    return None, "text 过长（最多 2000 字符）"
+                args["text"] = text
+            name, name_error = self._name_arg(merged)
+            if name_error:
+                return None, name_error
+            if name:
+                args["name"] = name
+            style, style_error = self._shape_style_args(
+                merged, keys=("fill", "line", "shadow", "corner_radius")
+            )
+            if style_error:
+                return None, style_error
+            args.update(style or {})
+            op["slide_index"] = slide_index
+            op.update(args)
+            op["description"] = self._description(
+                raw, f"插入{shapes_draw._ZH_NAME.get(prst, args['kind'])}"
+            )
+            op["meta"] = {"slide_index": slide_index, **args}  # meta.kind 即形状类型（rectangle / …）
+            return self._finish_v03_op(op, raw, merged, extra=("add_shape", _json_key(args)))
+
+        if action == "add_line":
+            slide_index, slide_error = self._target_slide(merged, action)
+            if slide_error:
+                return None, slide_error
+            args, args_error = self._line_args(merged)
+            if args is None:
+                return None, args_error
+            op["slide_index"] = slide_index
+            op.update(args)
+            op["meta"] = {"slide_index": slide_index, "kind": "line", **args}
+            return self._finish_v03_op(op, raw, merged, extra=("add_line", _json_key(args)))
+
+        if action == "group_objects":
+            slide_index, slide_error = self._target_slide(merged, action)
+            if slide_error:
+                return None, slide_error
+            raw_ids = merged.get("shape_ids")
+            if not isinstance(raw_ids, list):
+                return None, (
+                    f"group_objects 需要 shape_ids 列表（本页顶层对象 id，2–{edits.MAX_GROUP_MEMBERS} 个）"
+                )
+            ids: List[str] = []
+            for value in raw_ids:
+                sid = str(value or "").strip()
+                if not sid:
+                    return None, "shape_ids 含空 id"
+                if sid not in ids:
+                    ids.append(sid)
+            if not 2 <= len(ids) <= edits.MAX_GROUP_MEMBERS:
+                return None, f"group_objects 需要 2–{edits.MAX_GROUP_MEMBERS} 个对象（收到 {len(ids)} 个）"
+            for sid in ids:
+                if edits.parse_cell_id(sid):
+                    return None, f"{sid} 是表格单元格，不能参与组合；表格请用表格对象 id"
+                entry, member_slide, error = self._v03_resolve(sid)
+                if error:
+                    return None, f"{sid}：{error}"
+                if member_slide != slide_index:
+                    return None, "group_objects 只支持同一页内的对象"
+                if entry.get("grouped"):
+                    return None, f"{sid} 在分组内，不能再参与组合（如需调整请先 ungroup）"
+            name, name_error = self._name_arg(merged)
+            if name_error:
+                return None, name_error
+            op["slide_index"] = slide_index
+            op["shape_ids"] = ids
+            if name:
+                op["name"] = name
+            op["description"] = self._description(raw, f"组合 {len(ids)} 个对象")
+            op["meta"] = {"slide_index": slide_index, "kind": "group", "count": len(ids), "members": ids}
+            if name:
+                op["meta"]["name"] = name
+            return self._finish_v03_op(op, raw, merged, extra=("group_objects", name))
+
+        if action == "ungroup":
+            shape_id = str(raw.get("shape_id") or raw.get("target_id") or raw.get("id") or "").strip()
+            if not shape_id:
+                return None, "ungroup 缺少 shape_id"
+            entry, slide_index, error = self._v03_resolve(shape_id)
+            if error:
+                return None, error
+            if str(entry.get("kind")) != "group":
+                return None, "ungroup 需要组合对象（kind=group）；请用 inspect_shapes 确认 shape_id"
+            error = self._slide_index_mismatch(merged, slide_index)
+            if error:
+                return None, error
+            op["shape_id"] = shape_id
+            op["slide_index"] = slide_index
+            op["meta"] = {
+                "slide_index": slide_index, "kind": "group", "shape_name": entry.get("name"),
+                "child_count": self.view.child_counts.get(shape_id, 0),
+            }
+            return self._finish_v03_op(op, raw, merged)
+
+        if action == "chart_from_table":
+            table_id = str(
+                merged.get("table_shape_id") or raw.get("shape_id") or raw.get("target_id") or ""
+            ).strip()
+            cell_ref = edits.parse_cell_id(table_id)
+            if cell_ref:
+                table_id = cell_ref[0]  # 单元格 id → 它所在的表格
+            if not table_id:
+                return None, "chart_from_table 缺少 table_shape_id（表格对象 id，如 s3_id5；单元格 id 也可以）"
+            table = self.view.table_by_id.get(table_id)
+            if table is None:
+                return None, "table_shape_id 不是表格；请先用 read_slides / read_table 找到表格 shape_id"
+            slide_index = _slide_index_of(table)
+            if not self.view.is_scoped(slide_index):
+                return None, "表格不在当前处理范围"
+            error = self._slide_index_mismatch(merged, slide_index)
+            if error:
+                return None, error
+            chart_type, type_error = self._chart_type_arg(merged)
+            if chart_type is None:
+                return None, type_error
+            replace = merged.get("replace_table")
+            if replace is not None and (replace if isinstance(replace, bool) else _as_bool(replace)):
+                # 对话里不让一个看不见的开关删掉整张表格；要顶替表格走 position=replace（卡片上有显示）
+                return None, (
+                    "chart_from_table 不接受 replace_table（true 会删除原表格）；"
+                    "要顶替表格请写 position=replace（同样会移除原表格，需在 description 里说明）"
+                )
+            args = {"chart_type": chart_type}
+            title = merged.get("title")
+            if title is not None:
+                title = str(title).strip()
+                if len(title) > 200:
+                    return None, "title 过长（最多 200 字符）"
+                if title:
+                    args["title"] = title
+            position = str(merged.get("position") or "right").strip().lower()
+            if position not in chart_build.POSITIONS:
+                return None, f"position 只能是 right / below / replace（收到 {merged.get('position')!r}）"
+            args["position"] = position
+            if merged.get("bbox_emu") is not None:
+                bbox, bbox_error = self._chart_bbox(merged.get("bbox_emu"))
+                if bbox is None:
+                    return None, bbox_error
+                args["bbox_emu"] = bbox
+            for name, minimum, unit in (("gap_emu", 0, "非负整数"), ("width_emu", 1, "正整数"),
+                                        ("height_emu", 1, "正整数")):
+                if merged.get(name) is None:
+                    continue
+                value = _as_int(merged.get(name))
+                if value is None or value < minimum:
+                    return None, f"{name} 必须是{unit} EMU（收到 {merged.get(name)!r}）"
+                args[name] = value
+            categories_from = str(merged.get("categories_from") or "auto").strip().lower()
+            if categories_from not in chart_build.CATEGORIES_FROM:
+                return None, (
+                    f"categories_from 只能是 auto / first_col / first_row / no_header"
+                    f"（收到 {merged.get('categories_from')!r}）"
+                )
+            args["categories_from"] = categories_from
+            op["slide_index"] = slide_index
+            op["table_shape_id"] = table_id
+            op.update(args)
+            op["description"] = self._description(raw, f"表格转图表（{_chart_type_label(chart_type)}）")
+            op["meta"] = {
+                "slide_index": slide_index, "kind": "chart", "table_shape_id": table_id,
+                "chart_type": chart_type, "position": position,
+            }
+            return self._finish_v03_op(
+                op, raw, merged, extra=("chart_from_table", table_id, _json_key(args))
+            )
+
+        # ---------- v0.5 补通：切换动画 / 隐藏页 / 文档属性 / 替代文本 / lint 自修 ----------
+
+        if action == "set_transition":
+            if merged.get("slide_index") is not None and merged.get("pages") not in (None, ""):
+                return None, "slide_index 与 pages 只能给一个（单页用 slide_index，多页用 pages）"
+            try:
+                effect = edits._transition_effect(merged)
+                if effect != "none":
+                    edits._build_transition(effect, merged)  # 只为校验 speed / advance / direction
+            except edits.PatchError as exc:
+                return None, str(exc)
+            op["effect"] = effect
+            if effect != "none":
+                if merged.get("speed") is not None:
+                    op["speed"] = edits._TRANSITION_SPEEDS.get(str(merged.get("speed")).strip().lower())
+                advance_click = merged.get("advance_on_click", merged.get("adv_click"))
+                if advance_click is not None:
+                    op["advance_on_click"] = bool(advance_click)
+                advance_after = merged.get("advance_after", merged.get("advance_after_seconds"))
+                if advance_after is not None:
+                    seconds = float(advance_after)
+                    op["advance_after"] = int(seconds) if seconds.is_integer() else seconds
+                if edits._TRANSITION_DIRS[effect]:
+                    direction = merged.get("direction") or merged.get("dir")
+                    if direction is not None:
+                        op["direction"] = str(direction).strip()
+            if merged.get("pages") not in (None, ""):
+                indices, pages_out, pages_error = self._pages_selector(merged, action)
+                if pages_error:
+                    return None, pages_error
+                op["pages"] = pages_out
+                op["slide_index"] = None  # 多页 / 整份：apply 侧以 pages 为准
+                targets = len(indices)
+            else:
+                # 不写 pages：单页范围缺省只改当前页；整份范围才是整套（与 font_scale 同一套范围规则）
+                slide_index, _scope_label, scope_error = self._v03_scope(merged)
+                if scope_error:
+                    return None, scope_error
+                op["slide_index"] = slide_index
+                targets = 1 if slide_index is not None else self.view.total_slides
+                if slide_index is None:
+                    op["pages"] = "all"
+            op["meta"] = {"kind": "transition", "effect": effect, "pages": targets}
+            options = {
+                name: op[name]
+                for name in ("speed", "advance_on_click", "advance_after", "direction")
+                if name in op
+            }
+            return self._finish_v03_op(op, raw, merged, extra=("transition", effect, _json_key(options)))
+
+        if action in ("hide_slide", "show_slide"):
+            hide = action == "hide_slide"
+            # pages 必须明说（缺省整份会把所有页一起隐藏 / 显示）；单页范围缺省取当前页
+            indices, pages_out, pages_error = self._pages_selector(
+                merged, action, allow_all=not hide, default_current=True
+            )
+            if pages_error:
+                return None, pages_error
+            op["pages"] = pages_out
+            op["slide_index"] = None if pages_out == "all" else indices[0]
+            op["hidden"] = hide
+            op["meta"] = {
+                "kind": "visibility", "hidden": hide, "pages": len(indices),
+                "page_numbers": [index + 1 for index in indices[:20]],
+            }
+            return self._finish_v03_op(op, raw, merged, extra=("visibility", hide))
+
+        if action == "edit_props":
+            if merged.get("slide_index") is not None:
+                return None, "edit_props 改的是整份文稿的文档属性，不需要 slide_index；请去掉后重试"
+            if len(self.view.scope_slides) < self.view.total_slides:
+                return None, _DECK_SCOPE_HINT
+            props, props_error = self._props_args(merged)
+            if props_error:
+                return None, props_error
+            op["scope"] = "deck"
+            op["props"] = props
+            op["meta"] = {"kind": "props", "fields": sorted(props)}
+            return self._finish_v03_op(op, raw, merged, extra=("props", _json_key(props)))
+
+        if action == "set_alt_text":
+            shape_id = str(raw.get("shape_id") or raw.get("target_id") or raw.get("id") or "").strip()
+            if not shape_id:
+                return None, "set_alt_text 缺少 shape_id"
+            if edits.parse_cell_id(shape_id):
+                return None, (
+                    f"set_alt_text 不支持表格单元格：{shape_id}；请对表格对象本身"
+                    "（如 s3_id5）、图片或形状设置"
+                )
+            if edits.SMARTART_NODE_ID_RE.fullmatch(shape_id):
+                return None, (
+                    f"set_alt_text 不支持 SmartArt 节点：{shape_id}；请对 SmartArt 整体对象设置"
+                )
+            entry, slide_index, error = self._v03_resolve(shape_id)
+            if error:
+                return None, error
+            text = merged.get("alt_text")
+            if text is None:
+                text = merged.get("descr")
+            if text is None:
+                return None, "set_alt_text 需要 alt_text（空字符串表示清除替代文本）"
+            if not isinstance(text, str):
+                text = str(text)
+            if len(text) > edits.MAX_ALT_TEXT_CHARS:
+                return None, f"alt_text 过长（最多 {edits.MAX_ALT_TEXT_CHARS} 字符）"
+            error = self._slide_index_mismatch(merged, slide_index)
+            if error:
+                return None, error
+            op["shape_id"] = shape_id
+            op["slide_index"] = slide_index
+            op["alt_text"] = text
+            op["meta"] = {
+                "slide_index": slide_index, "kind": entry.get("kind"),
+                "shape_name": entry.get("shape_name") or entry.get("name"),
+            }
+            return self._finish_v03_op(op, raw, merged, extra=("alt_text", text))
+
+        if action == "fix_issues":
+            kinds_raw = merged.get("kinds")
+            if kinds_raw is None:
+                kinds = list(lint.FIXABLE_KINDS)
+            elif isinstance(kinds_raw, str):
+                kinds = [kinds_raw.strip().lower()]
+            elif isinstance(kinds_raw, list):
+                kinds = [str(kind).strip().lower() for kind in kinds_raw]
+            else:
+                return None, "fix_issues 的 kinds 必须是字符串或列表（text_overflow / font_size_out_of_range / shape_off_canvas）"
+            if not kinds or any(not kind for kind in kinds):
+                return None, "fix_issues 的 kinds 不能为空（text_overflow / font_size_out_of_range / shape_off_canvas）"
+            unknown = [kind for kind in kinds if kind not in lint.FIXABLE_KINDS]
+            if unknown:
+                return None, (
+                    f"fix_issues 不支持的问题类型：{unknown}"
+                    "（可选 text_overflow / font_size_out_of_range / shape_off_canvas）"
+                )
+            kinds = list(dict.fromkeys(kinds))
+            if merged.get("pages") in (None, "") or (
+                isinstance(merged.get("pages"), str) and merged.get("pages").strip().lower() in ("all", "*", "全部")
+            ):
+                # 缺省整份：需要整份范围（与其它 deck 操作一致）
+                if len(self.view.scope_slides) < self.view.total_slides:
+                    return None, _DECK_SCOPE_HINT
+                op["pages"] = "all"
+                targets = self.view.total_slides
+            else:
+                indices, pages_out, pages_error = self._pages_selector(merged, action)
+                if pages_error:
+                    return None, pages_error
+                op["pages"] = pages_out
+                targets = len(indices)
+            op["slide_index"] = None  # lint 自修按 pages 选页，不绑单个对象
+            op["kinds"] = kinds
+            op["meta"] = {"kind": "fix", "kinds": kinds, "pages": targets}
+            return self._finish_v03_op(op, raw, merged, extra=("fix", tuple(kinds)))
+
         return None, f"不支持的操作：{action}"
 
     def _v03_scope_deck_required(self, merged: Dict[str, Any]):
@@ -2012,37 +3491,43 @@ class _OperationStore:
         return index, None
 
     def _finish_v03_op(
-        self, op: Dict[str, Any], raw: Dict[str, Any], merged: Dict[str, Any]
+        self, op: Dict[str, Any], raw: Dict[str, Any], merged: Dict[str, Any],
+        extra: Optional[tuple] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """去重登记。extra 追加进去重键：同一对象上不同参数的 v0.7 排版/分节操作是不同操作。"""
         op.setdefault("meta", {})
         if "slide_index" in op:
             op["meta"].setdefault("slide_index", op["slide_index"])
-        key = (
-            op.get("action"),
-            op.get("slide_index"),
-            op.get("shape_id"),
-            tuple(op.get("shape_ids") or []),
-            op.get("font_name"),
-            op.get("find"),
-            op.get("replace"),
-            op.get("delta_pt"),
-            op.get("align"),
-            op.get("mode"),
-            op.get("op"),
-            op.get("pages"),
-            op.get("layout"),
-            op.get("title"),
-            op.get("url"),
-            json.dumps(op.get("items"), ensure_ascii=False) if op.get("items") else None,
-            json.dumps(op.get("series"), ensure_ascii=False) if op.get("series") else None,
-            json.dumps(op.get("categories"), ensure_ascii=False) if op.get("categories") else None,
-            op.get("position"),
-            op.get("color"),
-            json.dumps(op.get("gradient"), ensure_ascii=False, sort_keys=True) if op.get("gradient") else None,
-            # v0.5：重主题 / 调色板映射（不同 palette 是不同操作）
-            json.dumps(op.get("palette"), ensure_ascii=False, sort_keys=True) if op.get("palette") else None,
-            json.dumps(op.get("fonts"), ensure_ascii=False, sort_keys=True) if op.get("fonts") else None,
-            json.dumps(op.get("mapping"), ensure_ascii=False, sort_keys=True) if op.get("mapping") else None,
+        key = tuple(
+            _hashable(part)
+            for part in (
+                op.get("action"),
+                op.get("slide_index"),
+                op.get("shape_id"),
+                tuple(op.get("shape_ids") or []),
+                op.get("font_name"),
+                op.get("find"),
+                op.get("replace"),
+                op.get("delta_pt"),
+                op.get("align"),
+                op.get("mode"),
+                op.get("op"),
+                op.get("pages"),
+                op.get("layout"),
+                op.get("title"),
+                op.get("url"),
+                json.dumps(op.get("items"), ensure_ascii=False) if op.get("items") else None,
+                json.dumps(op.get("series"), ensure_ascii=False) if op.get("series") else None,
+                json.dumps(op.get("categories"), ensure_ascii=False) if op.get("categories") else None,
+                op.get("position"),
+                op.get("color"),
+                json.dumps(op.get("gradient"), ensure_ascii=False, sort_keys=True) if op.get("gradient") else None,
+                # v0.5：重主题 / 调色板映射（不同 palette 是不同操作）
+                json.dumps(op.get("palette"), ensure_ascii=False, sort_keys=True) if op.get("palette") else None,
+                json.dumps(op.get("fonts"), ensure_ascii=False, sort_keys=True) if op.get("fonts") else None,
+                json.dumps(op.get("mapping"), ensure_ascii=False, sort_keys=True) if op.get("mapping") else None,
+                *(extra or ()),
+            )
         )
         if key in self.v03_keys:
             return None, "已提交过相同的批量操作"
@@ -2100,6 +3585,10 @@ class _OperationStore:
             for key in ("source_slide", "position", "after_slide", "layout_index", "slide", "to"):
                 if op.get(key) is not None:
                     item[key] = op.get(key)
+            if op.get("action") == "add_outline_slides":
+                item["cover"] = op.get("cover")
+                item["pages"] = (op.get("meta") or {}).get("pages")
+                item["outline"] = _clip(op.get("outline"), 200)
         if op.get("action") in V03_ACTIONS:
             for key in (
                 "font_name", "find", "replace", "delta_pt", "align", "mode", "op",
@@ -2108,10 +3597,245 @@ class _OperationStore:
                 "categories", "series", "palette", "fonts", "mapping", "type",
                 "duration_ms", "advance_after_ms", "advance_on_click", "props",
                 "alt_text", "hidden",
+                # v0.7：图表 / 段落排版 / 文本框自适应 / 分节 / 全稿换图
+                "chart_type", "legend", "all_occurrences", "paragraphs", "line_spacing",
+                "line_spacing_pt", "space_before_pt", "space_after_pt", "bullet", "bullet_char",
+                "indent_level", "autofit", "word_wrap", "anchor", "margins_pt", "sections",
+                # v0.7：形状样式 / 图片编辑 / 表格样式 / 画形状与线条 / 组合 / 表格转图表
+                "kind", "name", "bbox_emu", "bbox_frac", "fill", "line", "shadow", "corner_radius",
+                "rotation", "flip_h", "flip_v", "crop", "rounded", "border", "reset", "preset",
+                "header_fill", "header_text_color", "body_fill", "band_fill", "band", "bold_header",
+                "first_col", "table_shape_id", "gap_emu", "width_emu", "height_emu", "categories_from",
+                "x1_emu", "y1_emu", "x2_emu", "y2_emu", "width_pt", "dash", "head", "tail",
+                # v0.5：切换动画 / lint 自修
+                "effect", "speed", "direction", "advance_after", "kinds",
             ):
                 if op.get(key) is not None:
                     item[key] = op.get(key)
         return item
+
+    # ---------- v0.7 工具：rewrite_text（AI 文案改写）/ consistency_check（整稿一致性检查） ----------
+    # 两者都把产出推进同一个 store：受本轮操作预算（limit）与单批 ≤ MAX_OPS_PER_CALL 约束，
+    # 超出预算的条数如实报给模型（让它缩小范围再调），不悄悄丢。
+
+    def _tool_scope_error(self, slides: Any) -> Optional[str]:
+        """工具参数 slides（0-based 页码列表）：省略 = 当前处理范围；给出的页都必须在范围内。"""
+        if slides is None:
+            return None
+        if not isinstance(slides, list) or not slides:
+            return "slides 必须是页码列表（0-based，如 [0, 2]）；省略表示当前处理范围"
+        for value in slides:
+            index = _as_int(value)
+            if index is None:
+                return f"slides 含无效页码（收到 {value!r}）"
+            if not self.view.is_scoped(index):
+                return f"第 {index + 1} 页（slide_index={index}）不在当前处理范围"
+        return None
+
+    def _fix_protected(self, obj: Dict[str, Any]) -> bool:
+        """一致性修复只动处理范围内的非保护对象（检查本身看整份，修复不能越界）。"""
+        return not self.view.is_scoped(_slide_index_of(obj)) or self._protected_text(obj)
+
+    def _add_generated(self, patches: List[Dict[str, Any]]) -> Tuple[int, List[Dict[str, Any]], int]:
+        """规划器 / 修复器产出的补丁 → 分批（≤ MAX_OPS_PER_CALL）推入 store，且不超本轮预算。
+
+        返回 (加入数, 被 store 拒掉的 [{"id", "reason"}], 因预算未加入的条数)。"""
+        budget = max(0, self.limit - len(self.ops))
+        queued = patches[:budget]
+        added = 0
+        rejected: List[Dict[str, Any]] = []
+        for start in range(0, len(queued), MAX_OPS_PER_CALL):
+            chunk = queued[start:start + MAX_OPS_PER_CALL]
+            result = self.add_batch(chunk)
+            added += int(result.get("accepted") or 0)
+            reasons = {entry.get("index"): entry.get("reason") for entry in result.get("reasons") or []}
+            for index, patch in enumerate(chunk):
+                if index in reasons:
+                    rejected.append({
+                        "id": str(patch.get("shape_id") or f"slide:{patch.get('slide_index')}"),
+                        "reason": reasons[index],
+                    })
+        return added, rejected, max(0, len(patches) - len(queued))
+
+    def tool_rewrite_text(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """rewrite_text：整稿翻译 / 润色 / 精简 / 扩写 / 校对 / 讲稿 → 可审阅的 edit / edit_notes 操作。
+
+        模型调用走 copyedit.plan_rewrite（注入 call_llm）；受保护文本（页码 / 页脚 / logo）跳过；
+        只差空白的改写 store 会拒，先在这里滤掉；结果按预算分批加入 store。"""
+        mode = str(args.get("mode") or "").strip().lower()
+        if mode not in copyedit.MODES:
+            return {"error": (
+                "rewrite_text 需要 mode（translate 翻译 / polish 润色 / condense 精简 / "
+                "expand 扩写 / proofread 校对 / notes 讲稿）"
+            )}
+        slides = args.get("slides")
+        error = self._tool_scope_error(slides)
+        if error:
+            return {"error": error}
+        # 不指定页码 = 当前处理范围（范围外的页改不了，store 也会拒）
+        if slides is None and len(self.view.scope_slides) < self.view.total_slides:
+            slides = list(self.view.scope_slides)
+        shape_ids = args.get("shape_ids")
+        if shape_ids is not None and (not isinstance(shape_ids, list) or not shape_ids):
+            return {"error": 'shape_ids 必须是对象 id 列表（如 ["s0_id2"]）；省略表示不限'}
+        title = _slide_title(self.view.objects_by_slide.get(0, []))
+        try:
+            result = copyedit.plan_rewrite(
+                self.view.objects, mode=mode, call_llm=_copyedit_llm(mode),
+                slides=slides, shape_ids=shape_ids,
+                target_lang=args.get("target_lang"), tone=args.get("tone"),
+                is_protected=self._protected_text,
+                deck_title=None if title == "（无文本）" else title,
+                total_minutes=args.get("total_minutes"),
+            )
+        except ValueError as exc:
+            # 规划器把模型异常与参数错误都包成 ValueError（中文说明）；模型失败时提示模型别编造结果
+            detail = _engine_reason(exc, "plan_rewrite")
+            if detail.startswith("模型调用失败"):
+                return {"error": f"rewrite_text {detail}；请向用户说明原因，不要编造改写结果"}
+            return {"error": f"rewrite_text {detail}"}
+        stats = result["stats"]
+        if not stats["objects"]:
+            return {
+                "error": "所选范围内没有可读文本，未生成讲稿" if mode == "notes" else "所选范围内没有可改写的文本",
+                "hint": "换一组页码（slides）或对象（shape_ids）后再调用，或用 finish 告知用户",
+            }
+        patches = [
+            patch for patch in result["patches"]
+            if not (patch.get("action") == "edit" and _whitespace_only_patch(patch))
+        ]
+        whitespace_only = len(result["patches"]) - len(patches)
+        added, rejected, remaining = self._add_generated(patches)
+        skipped: List[Dict[str, Any]] = list(result["skipped"]) + rejected
+        skipped.extend({"id": None, "reason": "只差空白，无需修改"} for _ in range(whitespace_only))
+        summary = f"已加入 {added} 条{result['label']}修改建议（待用户审阅）"
+        if skipped:
+            summary += f"；跳过 {len(skipped)} 处：{_reasons_text(skipped)}"
+        if remaining:
+            summary += f"；剩余 {remaining} 处未加入本轮预算，可缩小范围后再次调用"
+        return {
+            "summary": summary,
+            "mode": mode,
+            "label": result["label"],
+            "added": added,
+            "skipped": len(skipped),
+            "skipped_reasons": [
+                {"reason": reason, "count": count} for reason, count in _count_reasons(skipped)[:MAX_REPORT_REASONS]
+            ],
+            "skipped_detail": skipped[:12],
+            "remaining": remaining,
+            "added_ids": [
+                str(op.get("shape_id") or f"slide:{op.get('slide_index')}") for op in self.ops[-added:]
+            ] if added else [],
+            "objects": stats["objects"],
+            "calls": stats["calls"],
+            "note": "操作已加入待审阅列表（用户确认后才应用）；可继续处理其它页面，或用 finish 总结",
+        }
+
+    def tool_consistency_check(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """consistency_check：整稿一致性检查（纯文本规则，不调模型）。
+
+        fix=true 时把可机械修复的 issue（术语大小写 / 标点 / 空格 / 引号 / 省略号）合成
+        「一个对象最多一条」edit 操作加入待审阅列表；数字 / 日期格式、中英文间距、残留占位符
+        只报告不自动修。检查看整份，修复只动处理范围内的非保护对象。"""
+        fix_raw = args.get("fix")
+        fix = False
+        if fix_raw is not None:
+            fix = fix_raw if isinstance(fix_raw, bool) else _as_bool(fix_raw)
+            if fix is None:
+                return {"error": f"fix 必须是布尔值（true/false，收到 {fix_raw!r}）"}
+        try:
+            report = consistency.check_consistency(self.view.objects, is_protected=self._protected_text)
+        except ValueError as exc:
+            return {"error": f"consistency_check 失败：{exc}"}
+        issues = report["issues"]
+        warn = sum(1 for issue in issues if issue["severity"] == "warn")
+        info = len(issues) - warn
+        lines: List[str] = []
+        for issue in issues[:MAX_REPORT_ISSUES]:
+            variants = "、".join(
+                f"{variant.get('text')} ×{variant.get('count')}" for variant in issue["variants"][:4]
+            )
+            lines.append(
+                f"[{issue['severity']}] {issue['title']} — {variants} — {issue['suggestion']}"
+                f" — 涉及 {len(issue['objects'])} 个对象"
+            )
+        present = list(dict.fromkeys(issue["kind"] for issue in issues))
+        manual = [kind for kind in present if kind not in consistency.FIXABLE_KINDS]
+        summary = f"一致性评分 {report['score']}/100：{warn} 个告警、{info} 个提示"
+        if len(issues) > MAX_REPORT_ISSUES:
+            summary += f"（共 {len(issues)} 条，以下列出前 {MAX_REPORT_ISSUES} 条）"
+        detail: Dict[str, Any] = {
+            "summary": summary,
+            "score": report["score"],
+            "issues": lines,
+            "issue_count": len(issues),
+            "warn": warn,
+            "info": info,
+            "manual_kinds": manual,
+            "manual_hint": (
+                "以下类型只报告、不自动修复（改法要人定），请按 suggestion 用 edit 手动处理："
+                + "、".join(_CONSISTENCY_KIND_LABELS.get(kind, kind) for kind in manual)
+            ) if manual else None,
+            "stats": report["stats"],
+        }
+        if len(self.view.scope_slides) < self.view.total_slides:
+            detail["scope_note"] = "检查覆盖整份文稿；修复只会作用于当前处理范围内的对象"
+        if not fix:
+            detail["hint"] = '可用 consistency_check {"fix": true} 把可机械修复的问题转成 edit 操作（待用户审阅）'
+            return detail
+        try:
+            fixes = consistency.apply_fixes(self.view.objects, issues, is_protected=self._fix_protected)
+        except ValueError as exc:
+            detail["error"] = f"生成一致性修复失败：{exc}"
+            return detail
+        patches = [
+            patch for patch in fixes["patches"]
+            if not (patch.get("action") == "edit" and _whitespace_only_patch(patch))
+        ]
+        whitespace_only = len(fixes["patches"]) - len(patches)
+        added, rejected, remaining = self._add_generated(patches)
+        text = f"；已加入 {added} 条修复（待用户审阅）"
+        if rejected:
+            text += f"；未加入 {len(rejected)} 处：{_reasons_text(rejected)}"
+        if whitespace_only:
+            text += f"；{whitespace_only} 处只差空白（空格类修正需走 /apply，对话里加不进）"
+        if remaining:
+            text += f"；剩余 {remaining} 处未加入本轮预算，应用后重新 check"
+        detail["summary"] += text
+        detail.update({
+            "added": added,
+            "remaining": remaining,
+            "whitespace_only": whitespace_only,
+            "rejected": rejected[:12],
+            "kinds_applied": fixes["kinds_applied"],
+            "note": "修复操作已加入待审阅列表（用户确认后才应用）；数字 / 日期格式、残留占位符等请按 suggestion 手动 edit",
+        })
+        return detail
+
+
+def _copyedit_llm(mode: str) -> Callable[[str, str], str]:
+    """copyedit.plan_rewrite 需要的 call_llm(system_prompt, user_prompt) -> 模型原始文本。
+
+    走后端既有的 JSON 模式对话入口 streaming.stream_chat_json（与 agent 循环同一个函数，
+    测试照常替换 services.streaming.stream_chat_json）。stream_chat_json 只认顶层 JSON 对象，
+    而规划器文本模式的提示要的是 JSON 数组：给系统提示追加一句「数组放进 items 键下」的
+    包装要求，再把解析出的对象序列化交回规划器（它的解析器认 {"items": [...]} 包装）；
+    讲稿模式的提示本来要的就是 {"notes": ...} 对象，不用包装。"""
+    wrap = mode in copyedit.TEXT_MODES
+
+    def call_llm(system_prompt: str, user_prompt: str) -> str:
+        parsed, raw = streaming.stream_chat_json(
+            [
+                {"role": "system", "content": system_prompt + (REWRITE_WRAP_INSTRUCTION if wrap else "")},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.2,
+            max_tokens=4000,
+        )
+        return json.dumps(parsed, ensure_ascii=False) if isinstance(parsed, (dict, list)) else str(raw or "")
+
+    return call_llm
 
 
 def _canonical_action(value: Any) -> str:
@@ -2176,6 +3900,17 @@ def _trace_detail(action: str, args: Dict[str, Any], detail: Dict[str, Any]) -> 
     if action == "inspect_shapes":
         shapes = detail.get("shapes") or []
         return f"查看 {len(shapes)} 个对象"
+    if action == "inspect_xml":
+        if detail.get("shape_id"):
+            text = f"查看 {detail['shape_id']} 的原始 XML"
+        elif detail.get("slide_index") is not None:
+            text = f"查看第 {detail['slide_index'] + 1} 页的原始 XML"
+        else:
+            text = "查看原始 XML"
+        return text + "（已截断）" if detail.get("truncated") else text
+    if action in ("rewrite_text", "consistency_check"):
+        # v0.7：一句话观察（已加入 N 条 / 跳过 M 处 / 剩余 K 处；或评分与修复数）
+        return _clip(str(detail.get("summary") or ""), 200)
     if action == "propose_operations":
         text = f"提交 {detail.get('accepted', 0)} 条，累计 {detail.get('total', 0)} 条"
         if detail.get("dropped"):
@@ -2278,7 +4013,21 @@ SYSTEM_PROMPT = (
     '10. vision_check {"slides":[0,1]}：视觉自检——把当前版本渲染图交给多模态模型检查'
     "（文字溢出/乱码豆腐块/布局塌陷/对比度过低），返回结构化 issues；"
     "改完版式或字号后建议自检一次，发现问题就提交修复操作再复查；不传 slides 默认查当前范围（最多 6 页）。\n"
-    '11. finish {"summary":"...","reply":"给用户的回复","question":"可选反问"}：结束。\n\n'
+    '11. inspect_xml {"shape_id":"s0_id2"} 或 {"slide_index":3}：查看某个对象（含组内子对象、单元格）'
+    "或整页的原始 OOXML（最多 4000 字符，超出标 truncated）；样式/填充/边框等细节拿不准时先看原始 OOXML，"
+    "再提交 set_shape_style / paragraph_format 等操作；只读，不改文稿。\n"
+    '13. rewrite_text {"mode":"translate|polish|condense|expand|proofread|notes","slides":[0,1]|null,'
+    '"shape_ids":["s0_id2"]|null,"target_lang":"英文","tone":"更正式","total_minutes":10}：'
+    "整稿文案批量改写——把范围内可编辑文本分批交给模型，校验通过的变化成 edit（讲稿为 edit_notes）操作加入待审阅列表；"
+    "整稿翻译/润色/精简/扩写/校对/生成讲稿优先用 rewrite_text，而不是逐个对象手写 edit。"
+    "translate 必须给 target_lang；notes 可给 total_minutes（分钟，按各页文本量分摊）；"
+    "slides/shape_ids 省略 = 当前处理范围；观察结果里的 remaining 是因本轮操作预算没加入的条数，可缩小范围再调。\n"
+    '14. consistency_check {"fix":false}：整稿一致性检查（纯文本规则，不调模型）——术语大小写、'
+    "标点全半角、数字/日期格式、中英文间距、重复标点、引号样式、省略号、残留占位符，返回评分与问题清单；"
+    'fix=true 时把可机械修复的（术语大小写/标点/空格/引号/省略号）合成 edit 操作加入待审阅列表，'
+    "数字/日期格式、中英文间距、占位符只报告不自动修。交付前用 consistency_check 查术语大小写、"
+    "全半角、数字日期格式、残留占位符，发现问题先 fix 再手动处理剩余项。\n"
+    '15. finish {"summary":"...","reply":"给用户的回复","question":"可选反问"}：结束。\n\n'
     "操作 schema：\n"
     '- edit：{"action":"edit","shape_id":"...","after":"新文本","before":"可选原文",'
     '"description":"...","style":{"font_size_pt":18,"font_name":"微软雅黑","bold":true,'
@@ -2290,8 +4039,9 @@ SYSTEM_PROMPT = (
     '- add_textbox：{"action":"add_textbox","slide_index":3,"after":"文本",'
     '"bbox_emu":{"x":0,"y":0,"w":100,"h":100},"font_size_pt":18,"bold":false,'
     '"color":"1F4E79","alignment":"LEFT"}\n'
-    '- delete_textbox：{"action":"delete_textbox","shape_id":"..."} 仅限非分组的普通文本对象，'
-    "不能删除分组内文字或表格单元格。\n"
+    '- delete_textbox：{"action":"delete_textbox","shape_id":"..."} 删除非分组的文本框、形状或线条'
+    "（没有文字的色块、箭头也可以删，其 id 见 read_slides 返回的 visuals）；"
+    "不能删除分组内对象、表格单元格、图片或图表。\n"
     "幻灯片级操作（页码一律用 0-based slide_index，与 shape_id 前缀一致）：\n"
     '- duplicate_slide：{"action":"duplicate_slide","source_slide":0,"position":1,"description":"复制第1页"} '
     "复制整页（文字、样式、图片、表格、位置、备注全保留），position 默认插在源页后面。\n"
@@ -2349,6 +4099,20 @@ SYSTEM_PROMPT = (
     '- recolor：{"action":"recolor","mapping":{"FF0000":"0066CC"}} 全稿硬编码颜色映射替换'
     "（solidFill/渐变 stop/线条/文字色，含版式与母版）；与 theme_rebrand 互补——theme 管主题引用，"
     "recolor 管写死的颜色；先 search 确认色值来源再选操作。\n"
+    '- set_transition：{"action":"set_transition","effect":"fade|push|wipe|cut|dissolve|cover|zoom|split|…",'
+    '"speed":"slow|med|fast","direction":"l|r|u|d","advance_on_click":true,"advance_after":5,'
+    '"slide_index":单页可选,"pages":"2-5 或 all"} 页面切换动画（none 为移除）；direction 仅部分效果支持，'
+    "advance_after 为自动换片秒数；只给 slide_index 改单页，给 pages（1 起始）改多页，都不给或 pages=all "
+    "作用于整份（需要整份范围）。\n"
+    '- hide_slide / show_slide：{"action":"hide_slide","pages":"3-5"} 隐藏 / 取消隐藏页面'
+    "（pages 为 1 起始页码；播放与导出跳过隐藏页，内容不删）；不能隐藏全部页面。\n"
+    '- edit_props：{"action":"edit_props","props":{"title":"…","author":"…","subject":"…",'
+    '"keywords":"…","comments":"…","category":"…"}} 改文档属性（至少一项；整份文稿级，需要整份范围）。\n'
+    '- set_alt_text：{"action":"set_alt_text","shape_id":"图片/形状 id","alt_text":"图说"} '
+    "设置替代文本（无障碍；空字符串清除）；图片对象带 alt_text 字段可先读后补，表格单元格与 SmartArt 节点不支持。\n"
+    '- fix_issues：{"action":"fix_issues","kinds":["text_overflow","font_size_out_of_range",'
+    '"shape_off_canvas"],"pages":"all 或 2-5"} lint 自修：缩字号防溢出、字号收回 8–96pt、对象收回画布；'
+    "lint / vision_check 报出这些问题后用；缺省整份（需要整份范围）。\n"
     "SmartArt：read_slides 会把 SmartArt 节点列为 smartart_node 对象（shape_id 形如 s0_id90_n0），"
     "用 edit 修改 after 文本即可；SmartArt 结构重建不支持，只能改文字。\n"
     "v0.6 新增操作：\n"
@@ -2358,7 +4122,61 @@ SYSTEM_PROMPT = (
     "数量一致，饼图/环形图只支持一个系列；创建后可用 edit_chart 继续改数。\n"
     "- add_slide 支持 layout_name（如 \"标题和内容\"/\"Title and Content\"，中英等价模糊匹配）；"
     "不指定版式时自动套用全稿最常用版式保持品牌一致；版式清单见 GET /api/docs/{id}/layouts"
-    "（文档序列化里的 layouts 字段也带占位符类型与在用页数）。\n\n"
+    "（文档序列化里的 layouts 字段也带占位符类型与在用页数）。\n"
+    "v0.7 新增操作：\n"
+    '- paragraph_format：{"action":"paragraph_format","shape_id":"...","paragraphs":[0,1]（可选，省略=全部段落）,'
+    '"line_spacing":1.2,"space_before_pt":6,"space_after_pt":6,"bullet":"on|off","bullet_char":"•","indent_level":1} '
+    "行距/段前段后/项目符号/缩进级别；表格单元格（s3_id4_c0_1）同样可用；line_spacing（0.5–5 倍）与 "
+    "line_spacing_pt（1–400pt）二选一，段距 0–400pt，至少给一项。\n"
+    '- set_text_fit：{"action":"set_text_fit","shape_id":"...","autofit":"none|shrink|resize","word_wrap":true,'
+    '"anchor":"top|middle|bottom","margins_pt":{"left":7,"top":3}} 自动缩字防溢出（autofit=shrink）/'
+    "垂直对齐/内边距；仅普通文本形状，不支持表格单元格；至少给一项。\n"
+    '- set_sections：{"action":"set_sections","sections":[{"name":"背景","pages":"1-3"},{"name":"数据","pages":[4,5]},'
+    '{"name":"其余","pages":"all"}]} 用途：长文稿分节导航；pages 为 1 起始页码，须连续覆盖全部页面'
+    "（最后一节可写 all），需要整份范围；sections 为 [] 取消全部分节。"
+    "分节不要与增删/移动页面的操作放在同一批（分节记录的是操作前的页序）。\n"
+    "换 logo：replace_image 加 all_occurrences:true，全稿（含版式/母版）同一张图片一并替换。\n"
+    '- set_shape_style：{"action":"set_shape_style","shape_id":"...",'
+    '"fill":"1A1A2E"|{"type":"solid","color":"1A1A2E","alpha":0.8}|"none"|'
+    '{"type":"gradient","angle":90,"stops":[{"color":"0F172A"},{"color":"2563EB"}]},'
+    '"line":{"color":"CBD5E1","width_pt":1.5,"dash":"dash"}|{"none":true},'
+    '"shadow":{"on":true,"blur_pt":6,"distance_pt":3,"direction_deg":90}|{"on":false},'
+    '"corner_radius":0.1,"rotation":15,"flip_h":true} '
+    "用途：给形状/文本框/图片/连接符/组内成员改填充、描边、阴影、圆角、旋转翻转（用户要求换色块、加边框、"
+    "去阴影、圆角化时用）；颜色 RRGGBB，alpha 0–1，线宽 0–100pt，圆角 0–0.5，旋转 0–360 度；"
+    "组合与表格不可用（表格用 table_style）；至少给一项。\n"
+    '- edit_picture：{"action":"edit_picture","shape_id":"图片id","crop":{"left":0.1,"right":0.1},'
+    '"rounded":0.08,"border":{"color":"FFFFFF","width_pt":3}} 或 {"reset":true} '
+    "用途：裁剪 / 圆角 / 加边框 / 还原图片（用户要求把图裁掉一些、做圆角头像、给图描边时用）；"
+    "crop 各边 0–0.95 且左右/上下合计 < 0.98；只动图片本身，不改图片框位置大小。\n"
+    '- table_style：{"action":"table_style","shape_id":"表格id（s3_id5，单元格 id 也可）",'
+    '"preset":"header_band|header_only|plain_grid|zebra|minimal|dark_header","header_fill":"1F2937",'
+    '"header_text_color":"FFFFFF","body_fill":"FFFFFF","band_fill":"F3F4F6","band":true,'
+    '"bold_header":true,"border":{"color":"E5E7EB","width_pt":0.5},"first_col":false} '
+    "用途：美化表格（一键套预设，或逐项覆盖；颜色可用 RRGGBB 或 none，主题色写 "
+    '{"type":"scheme","value":"accent1"}）；至少给 preset 或一项。\n'
+    '- add_shape：{"action":"add_shape","slide_index":0,"kind":"rectangle|rounded_rectangle|ellipse|'
+    'triangle|right_arrow|chevron|pentagon|hexagon|diamond|star|callout|plus（中文别名亦可）",'
+    '"bbox_emu":{"x":0,"y":0,"w":100,"h":100} 或 bbox_frac {"x":0.1,"y":0.2,"w":0.3,"h":0.15}（二选一）,'
+    '"text":"可选","name":"可选","fill":…,"line":…,"shadow":…,"corner_radius":…} '
+    "用途：画色块 / 箭头 / 序号标签 / 流程图节点等装饰形状（需要页面上本来没有的形状时用，而不是改现有对象）；"
+    "新对象的 id 在操作反馈 meta.shape_id（s{n}_id{m}），下一轮可继续 set_shape_style / edit。\n"
+    '- add_line：{"action":"add_line","slide_index":0,"x1_emu":…,"y1_emu":…,"x2_emu":…,"y2_emu":…,'
+    '"color":"595959","width_pt":1.5,"dash":"solid|dash|dot","head":"none|triangle|stealth|arrow",'
+    '"tail":"triangle"} 用途：分隔线 / 连接线 / 箭头（坐标为整数 EMU）。\n'
+    '- group_objects：{"action":"group_objects","slide_index":0,"shape_ids":["s0_id2","s0_id3"],"name":"可选"} '
+    "用途：把相关对象（标题 + 色块、流程图的节点与连线）组合成整体以便一起移动；"
+    "仅本页顶层对象（占位符除外），2–50 个；组合后的 id 在操作反馈 meta.group_id。\n"
+    '- ungroup：{"action":"ungroup","shape_id":"组合id（kind=group）"} 用途：拆开组合，以便单独改成员。\n'
+    '- chart_from_table：{"action":"chart_from_table","slide_index":1,"table_shape_id":"s1_id2",'
+    '"chart_type":"column|bar_h|line|pie|area|doughnut","position":"right|below|replace","title":"可选",'
+    '"bbox_emu":可选,"categories_from":"auto|first_col|first_row|no_header"} '
+    "用途：把页面上已有的表格变成原生图表（用户说「把这张表画成图」时用；数据直接取自表格，auto 自动判断表头/类目）；"
+    "replace 顶替原表格；不接受 replace_table。\n"
+    '- add_outline_slides：{"action":"add_outline_slides","outline":"# 标题\\n- 要点\\n- 要点",'
+    '"after_slide":0 或 null,"cover":true} '
+    "按 Markdown 大纲批量生成页面（沿用当前文稿的版式与主题）：after_slide 为 0 起始插入位置；"
+    "生成后对象 id 全量重编号，需重新 read_slides。\n\n"
     f"约束：单次 propose 最多 {MAX_OPS_PER_CALL} 条，本次对话最多 {MAX_OPS} 条。\n\n"
     "工作方式：\n"
     "- 先理解意图：用户点名字段或页面时优先处理该对象/页面；模糊需求先 outline/read_slides 判断。\n"
@@ -2478,12 +4296,15 @@ def run_stream(
     undo_last: Optional[Callable[[Optional[int]], Dict[str, Any]]] = None,
     undo_handler: Optional[Callable[[], Dict[str, Any]]] = None,
     vision_check: Optional[Callable[[Optional[List[int]]], Dict[str, Any]]] = None,
+    pptx_path: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Run the streaming AI-led tool loop and return the done payload.
 
     Events emitted synchronously through ``emit``:
     start, step, token, thought, tool_call, tool_result, operations, plan,
     retry, summary, error, done.
+    ``pptx_path`` (v0.7) is only read by the inspect_xml tool; without it that
+    tool reports unavailable and every other tool behaves the same.
     """
     instruction = str(instruction or "").strip()
     if not instruction:
@@ -2525,7 +4346,7 @@ def run_stream(
             scope = "deck"
     scope_slides = [target_slide] if scope == "current" else list(range(total_slides))
 
-    view = _DeckView(objects, elements, tables, total_slides, scope_slides, slide_size, notes=notes)
+    view = _DeckView(objects, elements, tables, total_slides, scope_slides, slide_size, notes=notes, pptx_path=pptx_path)
     store = _OperationStore(view, instruction, MAX_OPS)
     model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
 
@@ -2783,6 +4604,56 @@ def run_stream(
                     "\n发现问题请提交修复操作（fix_issues/edit/style 等），"
                     "修复后可再次 vision_check 复查；没有问题就继续任务或 finish。"
                 )
+            conversation.append({"role": "user", "content": observation})
+            continue
+
+        if action in ("rewrite_text", "consistency_check"):
+            # v0.7：AI 文案改写 / 一致性检查——产出可审阅的 edit 操作进 store（受本轮操作预算约束），
+            # 新增的操作用 operations 事件推给前端（与 propose_operations 一致）
+            before_ops = len(store.ops)
+            try:
+                if action == "rewrite_text":
+                    detail = store.tool_rewrite_text(args)
+                else:
+                    detail = store.tool_consistency_check(args)
+            except Exception as exc:  # noqa: BLE001 — 工具异常变成 Observation 错误
+                detail = {"error": f"{action} 执行失败：{exc}"}
+            new_ops = store.ops[before_ops:]
+            if new_ops:
+                _safe_emit(
+                    emit,
+                    "operations",
+                    {"step": step, "operations": new_ops, "total": len(store.ops)},
+                )
+            _safe_emit(
+                emit,
+                "tool_result",
+                {
+                    "step": step,
+                    "action": action,
+                    "tool": action,
+                    "detail": _trace_detail(action, args, detail),
+                    "result": detail,
+                },
+            )
+            trace.append(
+                {
+                    "step": step,
+                    "thought": thought,
+                    "action": action,
+                    "detail": _trace_detail(action, args, detail),
+                }
+            )
+            observation = "Observation:\n" + json.dumps(detail, ensure_ascii=False)
+            if detail.get("error"):
+                observation += (
+                    "\n该调用失败：参数问题请修正后重试一次；模型调用失败就向用户说明原因，"
+                    "不要编造改写结果，也不要改为逐个对象手写同样的 edit。"
+                )
+            elif detail.get("added"):
+                observation += "\n操作已加入待审阅列表（用户确认后才应用）；可继续处理其它页面，或用 finish 总结。"
+            else:
+                observation += "\n本次没有加入新操作；根据 issues / skipped 决定是否手动 edit 或 finish。"
             conversation.append({"role": "user", "content": observation})
             continue
 

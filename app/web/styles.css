@@ -297,11 +297,26 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 .stage-toolbar {
   height: 46px; flex: 0 0 46px; display: flex; align-items: center; gap: 14px;
   padding: 0 14px; background: var(--panel-2); border-bottom: 1px solid var(--line);
+  container-type: inline-size;
 }
 .nav-group { display: flex; align-items: center; gap: 7px; }
 .slide-label { min-width: 56px; text-align: center; font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--ink-3); font-weight: 600; }
-.toolbar-hint { margin: 0 auto; font-size: 10.5px; color: var(--muted-2); }
-.toolbar-actions { display: flex; align-items: center; gap: 7px; }
+.toolbar-hint { margin: 0 auto; font-size: 10.5px; color: var(--muted-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toolbar-actions { display: flex; align-items: center; gap: 7px; flex: 0 0 auto; }
+/* v0.7 工具栏多了「文案」「一致性」：按工具栏自身宽度（而不是视口）收缩——
+   先收起提示语，再收起两个新按钮的文字只留图标（title 仍有提示）。
+   容器查询量的是 content-box（已扣除左右各 14px 内边距）：
+   740 = 导航 130 + 间距 + 五个按钮 355 + 提示语 232 的最小和；500 = 全文字按钮刚好放得下 */
+@container (max-width: 740px) {
+  .toolbar-hint { display: none; }
+}
+@container (max-width: 500px) {
+  .toolbar-actions { gap: 5px; }
+  .toolbar-actions .tool-label { display: none; }
+}
+@container (max-width: 410px) {
+  .stage-toolbar { height: auto; flex-basis: auto; flex-wrap: wrap; row-gap: 6px; padding-top: 6px; padding-bottom: 6px; }
+}
 .stage-scroll {
   flex: 1; min-height: 0; overflow: auto; padding: 22px;
   display: flex; align-items: center; justify-content: center;
@@ -1012,4 +1027,99 @@ select.mini-input { width: 82px; }
 .audit-list li.is-failed .audit-action,
 .audit-list li.is-failed .audit-meta {
   color: var(--red);
+}
+
+/* ---------- v0.7：导出菜单 / 文案与大纲对话框 / 一致性报告 ---------- */
+.menu-wrap { position: relative; display: inline-flex; }
+.export-btn svg { transition: transform .16s; }
+.export-btn[aria-expanded="true"] { background: var(--soft); border-color: var(--line-strong); }
+.export-btn[aria-expanded="true"] svg { transform: rotate(180deg); }
+.menu {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 60;
+  min-width: 150px; padding: 5px;
+  display: flex; flex-direction: column; gap: 1px;
+  background: var(--panel); border: 1px solid var(--line-strong); border-radius: 10px;
+  box-shadow: var(--shadow-md);
+}
+.menu-item {
+  display: flex; align-items: center; width: 100%;
+  border: 0; background: transparent; color: var(--ink-2);
+  padding: 7px 10px; border-radius: 6px; font-size: 12px; text-align: left;
+}
+.menu-item:hover, .menu-item:focus-visible { background: var(--soft); color: var(--ink); outline: none; }
+.menu-sep { height: 1px; margin: 4px 2px; background: var(--line); }
+
+.dialog.compact { width: min(480px, calc(100vw - 32px)); }
+.dialog-body {
+  display: flex; flex-direction: column; gap: 12px;
+  padding: 16px 20px 20px; overflow-y: auto; max-height: calc(min(78vh, 760px) - 78px);
+}
+.form-grid { display: grid; gap: 12px; }
+.form-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
+.form-field { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 0; }
+.form-field > .field-label { font-size: 10.5px; }
+.form-input {
+  width: 100%; border: 1px solid var(--line-strong); border-radius: 8px;
+  background: var(--surface); color: var(--ink); padding: 8px 10px;
+  font-size: 12.5px; line-height: 1.5; outline: none;
+  transition: border-color .15s, box-shadow .15s;
+}
+.form-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(37,99,235,.1); }
+.form-input::placeholder { color: var(--muted-2); }
+textarea.form-input { resize: vertical; min-height: 230px; line-height: 1.6; }
+.form-input.code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 12px; }
+.check-field {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 11.5px; color: var(--ink-3); cursor: pointer; user-select: none;
+}
+.check-field input { width: 14px; height: 14px; flex: 0 0 auto; accent-color: var(--accent); cursor: pointer; }
+.check-field.is-disabled, .check-field input:disabled { cursor: not-allowed; }
+.check-field.is-disabled { color: var(--muted-2); }
+.form-hint { margin: 0; font-size: 10.5px; color: var(--muted); line-height: 1.5; }
+.dialog-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.dialog-actions .form-error { flex: 1; min-width: 0; margin-right: auto; font-size: 11px; line-height: 1.5; color: var(--red); }
+
+/* 对话里的报告气泡：复用 system 气泡，但左对齐、可读字号 */
+.chat-msg.system.report .chat-bubble {
+  width: 100%; max-width: 100%; text-align: left;
+  border: 1px solid var(--line); background: var(--surface);
+  color: var(--ink-2); font-size: 11px; line-height: 1.6; padding: 10px 12px;
+}
+.report-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.report-head strong { font-size: 12px; color: var(--ink); }
+.report-head span { font-size: 10px; color: var(--muted); }
+.report-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.report-item { padding: 8px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); }
+.report-item[data-severity="warn"] { border-color: var(--line-amber); }
+.report-title { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 650; color: var(--ink); }
+.report-title > span:nth-child(2) { min-width: 0; }
+.report-mark { flex: 0 0 auto; font-weight: 700; }
+.report-mark.warn { color: var(--amber); }
+.report-mark.info { color: var(--accent-strong); }
+.report-title .link-btn { margin-left: auto; flex: 0 0 auto; }
+.report-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+.report-chip {
+  max-width: 100%; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--soft);
+  font-size: 10px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.report-chip b { color: var(--muted-2); font-weight: 600; }
+.report-suggestion { margin-top: 4px; font-size: 10.5px; color: var(--muted); }
+.report-suggestion::before { content: "→ 建议："; color: var(--muted-2); }
+.report-actions { display: flex; justify-content: flex-end; margin-top: 10px; }
+.chat-report-skip { margin-top: 6px; font-size: 10.5px; color: var(--muted); }
+.chat-report-more { margin-top: 6px; font-size: 10.5px; color: var(--amber); }
+.chat-report-skip summary { cursor: pointer; }
+.chat-report-skip ul { margin: 5px 0 0; padding-left: 16px; }
+
+/* 窄屏：头部按钮变多（大纲新建 / 导出），允许换行而不是挤出视口 */
+@media (max-width: 700px) {
+  .topbar { height: auto; flex-basis: auto; flex-wrap: wrap; padding-top: 8px; padding-bottom: 8px; row-gap: 6px; }
+  .top-actions { flex-wrap: wrap; }
+}
+/* 中等宽度：收窄顶栏按钮、「大纲新建」只留图标（title / aria-label 仍在），给文稿名留出位置 */
+@media (min-width: 981px) and (max-width: 1240px) {
+  .top-actions { gap: 6px; }
+  .top-actions .btn { padding: 8px 10px; }
+  #outlineNewBtn .top-label { display: none; }
 }

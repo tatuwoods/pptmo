@@ -28,6 +28,7 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
           新建会话
         </button>
+        <button class="btn ghost" id="outlineNewBtn" type="button" title="用 Markdown 大纲直接生成一份新文稿" aria-label="大纲新建" aria-haspopup="dialog">📝<span class="top-label">大纲新建</span></button>
         <button class="btn ghost" id="historyBtn" type="button" disabled>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5"/><path d="M12 7v5l3 2"/></svg>
           历史
@@ -40,6 +41,13 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12M9 3v4l-4 12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2L15 7V3"/></svg>
           审计
         </button>
+        <div class="menu-wrap">
+          <button class="btn ghost export-btn" id="exportBtn" type="button" title="导出为 PDF / 图片 / 讲义 / 大纲 / HTML / 长图 / Markdown" aria-haspopup="menu" aria-expanded="false" aria-controls="exportMenu" disabled>
+            导出
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="menu is-hidden" id="exportMenu" role="menu" aria-label="导出格式"></div>
+        </div>
         <button class="btn primary" id="downloadBtn" type="button" disabled>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12m0 0 4.5-4.5M12 16l-4.5-4.5M4 19h16"/></svg>
           下载 PPTX
@@ -112,6 +120,8 @@
               <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
               文本框
             </button>
+            <button class="btn tiny ghost" id="rewriteBtn" type="button" title="文案：润色 / 精简 / 扩写 / 校对 / 翻译 / 讲稿，生成待确认的修改建议" aria-label="文案" aria-haspopup="dialog">✨<span class="tool-label">文案</span></button>
+            <button class="btn tiny ghost" id="consistencyBtn" type="button" title="一致性检查：全稿术语、标点、数字与日期格式是否统一，可一键修复" aria-label="一致性检查">🔍<span class="tool-label">一致性</span></button>
             <button class="btn tiny ghost" id="visionBtn" type="button" title="多模态模型检查当前页渲染图（溢出/乱码/塌版）">👁 自检</button>
             <button class="btn tiny ghost" id="presentBtn" type="button" title="演示模式：全屏翻页 + 演讲者视图 + 排练计时">▶ 演示</button>
           </div>
@@ -278,6 +288,82 @@
       <button class="icon-btn" id="closeSessionLogBtn" type="button" aria-label="关闭">×</button>
     </div>
     <div class="message-list" id="messageList"></div>
+  </dialog>
+
+  <dialog class="dialog compact" id="rewriteDialog" aria-labelledby="rewriteDialogTitle">
+    <div class="dialog-head">
+      <div>
+        <h2 id="rewriteDialogTitle">✨ 文案</h2>
+        <p>AI 批量改写文字，结果作为待确认操作，审阅后才会写入 PPTX</p>
+      </div>
+      <button class="icon-btn" id="closeRewriteBtn" type="button" aria-label="关闭">×</button>
+    </div>
+    <form class="dialog-body form-grid" id="rewriteForm" novalidate>
+      <div class="form-row">
+        <label class="form-field">
+          <span class="field-label">模式</span>
+          <select class="form-input" id="rewriteMode" name="mode">
+            <option value="polish">润色</option>
+            <option value="condense">精简</option>
+            <option value="expand">扩写</option>
+            <option value="proofread">校对</option>
+            <option value="translate">翻译</option>
+            <option value="notes">讲稿</option>
+          </select>
+        </label>
+        <label class="check-field" id="rewriteScopeField" title="不勾选时只处理当前页">
+          <input type="checkbox" id="rewriteWholeDeck"> 整份文稿
+        </label>
+      </div>
+      <label class="form-field is-hidden" id="rewriteLangField">
+        <span class="field-label">目标语言</span>
+        <input class="form-input" id="rewriteTargetLang" type="text" placeholder="例如：英文" maxlength="40" autocomplete="off">
+      </label>
+      <label class="form-field">
+        <span class="field-label">语气要求（可选）</span>
+        <input class="form-input" id="rewriteTone" type="text" placeholder="例如：正式、克制，少用形容词" maxlength="200" autocomplete="off">
+      </label>
+      <label class="form-field is-hidden" id="rewriteMinutesField">
+        <span class="field-label">总时长（分钟，仅讲稿）</span>
+        <input class="form-input" id="rewriteMinutes" type="number" min="1" max="600" step="1" placeholder="例如：10">
+      </label>
+      <p class="form-hint" id="rewriteScopeHint">范围：第 1 页</p>
+      <div class="dialog-actions">
+        <span class="form-error is-hidden" id="rewriteError" role="alert"></span>
+        <button class="btn ghost" type="button" id="rewriteCancelBtn">取消</button>
+        <button class="btn primary" type="submit" id="rewriteSubmitBtn">生成修改建议</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="dialog" id="outlineDialog" aria-labelledby="outlineDialogTitle">
+    <div class="dialog-head">
+      <div>
+        <h2 id="outlineDialogTitle">📝 大纲新建</h2>
+        <p>粘贴 Markdown 大纲：每个 # / ## 标题生成一页，支持要点、表格与 &gt; 讲稿备注</p>
+      </div>
+      <button class="icon-btn" id="closeOutlineBtn" type="button" aria-label="关闭">×</button>
+    </div>
+    <form class="dialog-body form-grid" id="outlineForm" novalidate>
+      <label class="form-field">
+        <span class="field-label">标题（可选）</span>
+        <input class="form-input" id="outlineTitle" type="text" placeholder="例如：项目汇报" maxlength="100" autocomplete="off">
+      </label>
+      <label class="form-field">
+        <span class="field-label">Markdown 大纲</span>
+        <textarea class="form-input code" id="outlineText" rows="12" spellcheck="false" aria-label="Markdown 大纲" placeholder="# 项目汇报&#10;副标题：2026 年度&#10;&#10;## 背景与目标&#10;- 要点一&#10;- 要点二&#10;  - 子要点&#10;&#10;## 关键数据&#10;| 指标 | 数值 |&#10;|---|---|&#10;| 营收 | 100 |&#10;&gt; 讲稿备注写在这里"></textarea>
+      </label>
+      <label class="check-field" id="outlineTemplateField">
+        <input type="checkbox" id="outlineUseTemplate" disabled>
+        <span>以当前文稿为模板（沿用其母版、版式与配色）</span>
+      </label>
+      <p class="form-hint" id="outlineTemplateHint">未打开文稿：使用默认模板</p>
+      <div class="dialog-actions">
+        <span class="form-error is-hidden" id="outlineError" role="alert"></span>
+        <button class="btn ghost" type="button" id="outlineCancelBtn">取消</button>
+        <button class="btn primary" type="submit" id="outlineSubmitBtn">生成初稿</button>
+      </div>
+    </form>
   </dialog>
 
   <script type="module" src="/app.js"></script>

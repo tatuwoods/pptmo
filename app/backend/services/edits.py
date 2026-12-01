@@ -1307,6 +1307,26 @@ def _apply_one(prs, patch: Dict[str, Any], seen: Set[str]) -> int:
         _add_native_chart(prs.slides[slide_index], merged, slide_w, slide_h)
         return slide_index
 
+    if action in ("add_shape", "add_line", "group_objects", "chart_from_table"):
+        # v0.7 #1：按页定位的新增类操作（不依赖 shape_id；新对象的 id 记进 patch.meta，
+        # 调用方下一轮可拿着它继续编辑——页级操作之后 id 才会重编号）
+        try:
+            slide_index = int(merged.get("slide_index"))
+        except (TypeError, ValueError):
+            raise PatchError(f"{action} 需要 slide_index（0-based 页码）")
+        if slide_index < 0 or slide_index >= len(prs.slides):
+            raise PatchError(f"slide_index out of range: {slide_index}")
+        slide = prs.slides[slide_index]
+        if action == "add_shape":
+            _apply_add_shape(patch, merged, slide, slide_index)
+        elif action == "add_line":
+            _apply_add_line(patch, merged, slide, slide_index)
+        elif action == "group_objects":
+            _apply_group_objects(patch, merged, slide, slide_index)
+        else:
+            _apply_chart_from_table(patch, merged, slide, slide_index)
+        return slide_index
+
     if action == "slide_background":
         payload = patch.get("payload") or {}
         merged = {**patch, **payload}
@@ -1369,6 +1389,9 @@ def _apply_one(prs, patch: Dict[str, Any], seen: Set[str]) -> int:
     shape_id = str(patch.get("shape_id") or "")
     sa_match = SMARTART_NODE_ID_RE.fullmatch(shape_id)
     if sa_match:
+        if action in ("paragraph_format", "set_text_fit"):
+            # SmartArt 文本在 diagram data part 里，没有可直接排版的 TextFrame
+            raise PatchError(f"{action} 不支持 SmartArt 节点：{shape_id} 没有可直接排版的文本框")
         return _apply_smartart_edit(prs, patch, sa_match, shape_id)
     cell_ref = parse_cell_id(shape_id)
     parsed = parse_shape_id(shape_id)
@@ -1408,6 +1431,25 @@ def _apply_one(prs, patch: Dict[str, Any], seen: Set[str]) -> int:
             _validate_before(patch, current, shape_id)
             set_text_preserving_style(cell, "")
             return slide_index
+        if action == "paragraph_format":
+            # v0.7 #2：段落属性（a:pPr）对表格单元格同样生效
+            _apply_paragraph_format(patch, merged, cell.text_frame)
+            return slide_index
+        if action == "set_text_fit":
+            # 引擎虽接受 cell.text_frame，但表格的垂直对齐/内边距由 a:tcPr 决定，
+            # 往单元格 txBody 的 bodyPr 写 anchor/内边距 PowerPoint 不认——明确拒绝
+            raise PatchError(
+                f"set_text_fit 不支持表格单元格：{shape_id}"
+                "（表格的垂直对齐/内边距由单元格属性 a:tcPr 决定，bodyPr 不生效）"
+            )
+        if action in ("set_shape_style", "edit_picture", "ungroup"):
+            # v0.7：单元格 id 落到这里时给一句人话，而不是 'unsupported action for table cell'
+            hint = "；表格样式请用 table_style" if action == "set_shape_style" else "；请确认 shape_id 指向的对象类型"
+            raise PatchError(f"{action} 不支持表格单元格：{shape_id}{hint}")
+        if action == "table_style":
+            # v0.7：表格样式作用于整表，单元格 id 也接受——解析到它所在的表格
+            _apply_table_style(patch, merged, find_shape(slide, cell_ref[0]), cell_ref[0])
+            return slide_index
         if action not in ("edit", "style"):
             raise PatchError(f"unsupported action for table cell: {action}")
         _validate_before(patch, current, shape_id)
@@ -1441,7 +1483,23 @@ def _apply_one(prs, patch: Dict[str, Any], seen: Set[str]) -> int:
         _apply_remove_hyperlink(shape)
         return slide_index
     if action == "replace_image":
+        flag = merged.get("all_occurrences")
+        if isinstance(flag, str):
+            flag = flag.strip().lower() in ("1", "true", "yes", "y", "是")
+        if flag:
+            # v0.7 #4：全稿同一张图片（含版式/母版）一并替换 → 整组触达页
+            return _apply_replace_image_all(prs, slide, shape, merged, patch)
         _apply_replace_image(slide, shape, merged)
+        return slide_index
+    if action in ("paragraph_format", "set_text_fit"):
+        # v0.7 #2：text_layout 引擎接线；目标解析与 edit 一致（普通文本形状/组内子形状，
+        # 单元格在上方 cell_ref 分支处理；SmartArt 节点已拒绝）
+        if not getattr(shape, "has_text_frame", False):
+            raise PatchError(f"shape has no text frame: {shape_id}")
+        if action == "paragraph_format":
+            _apply_paragraph_format(patch, merged, shape.text_frame)
+        else:
+            _apply_text_fit(patch, merged, shape)
         return slide_index
     if action == "table_mod":
         if not getattr(shape, "has_table", False):
@@ -1453,6 +1511,19 @@ def _apply_one(prs, patch: Dict[str, Any], seen: Set[str]) -> int:
         return slide_index
     if action == "z_order":
         _apply_z_order(slide, shape, merged.get("mode"))
+        return slide_index
+    if action == "set_shape_style":
+        # v0.7 #1：shape_style 引擎接线；目标与 edit 同一套解析（普通形状/文本框/图片/连接符/组内子形状）
+        _apply_shape_style(patch, merged, shape, shape_id)
+        return slide_index
+    if action == "edit_picture":
+        _apply_edit_picture(patch, merged, shape, shape_id)
+        return slide_index
+    if action == "table_style":
+        _apply_table_style(patch, merged, shape, shape_id)
+        return slide_index
+    if action == "ungroup":
+        _apply_ungroup(patch, shape, shape_id, slide_index)
         return slide_index
     # A nested shape is found recursively; moving nested shapes in group coordinate
     # space is unsafe, so only text/style actions are allowed for groups.
@@ -1471,11 +1542,15 @@ def _apply_one(prs, patch: Dict[str, Any], seen: Set[str]) -> int:
         set_text_preserving_style(shape, "")
         return slide_index
     if action == "delete_textbox":
-        if not getattr(shape, "has_text_frame", False):
-            raise PatchError(f"shape has no text frame: {shape_id}")
+        # v0.7：也允许删除没有文字的普通形状与线条（色块、箭头、连接线），否则画出来的东西删不掉。
+        # 图片、嵌入对象、媒体不在此列：它们的 XML 标签不是 sp / cxnSp。
+        local = str(getattr(getattr(shape, "_element", None), "tag", "")).rsplit("}", 1)[-1]
+        if local not in ("sp", "cxnSp"):
+            raise PatchError(f"只能删除文本框、形状或线条，不能删除该对象: {shape_id}")
         if is_grouped:
             raise PatchError("cannot delete a shape inside a group")
-        _validate_before(patch, shape.text or "", shape_id)
+        if getattr(shape, "has_text_frame", False):
+            _validate_before(patch, shape.text or "", shape_id)
         _remove_shape(shape)
         return slide_index
     if action not in ("edit", "style", "geometry"):
@@ -1509,13 +1584,15 @@ def _apply_one(prs, patch: Dict[str, Any], seen: Set[str]) -> int:
 # sldIdLst element and the OPC relationship graph.
 
 SLIDE_ACTIONS = {"duplicate_slide", "add_slide", "delete_slide", "move_slide",
-                 "batch_slide_ops", "insert_summary", "generate_summary"}
+                 "batch_slide_ops", "insert_summary", "generate_summary",
+                 "add_outline_slides"}
 
 # deck-wide bulk ops (v0.3): run after shape patches but BEFORE slide-level ops
 # so slide_index parameters still refer to the base deck the caller read
 DECK_ACTIONS = {"font_unify", "replace_text", "font_scale", "add_page_numbers",
                  "highlight_text", "theme_rebrand", "recolor", "set_transition",
-                 "hide_slide", "show_slide", "edit_props", "fix_issues"}
+                 "hide_slide", "show_slide", "edit_props", "fix_issues",
+                 "set_sections"}
 
 _ACTION_ALIASES = {
     "update": "edit",
@@ -1637,6 +1714,39 @@ _ACTION_ALIASES = {
     "auto_fix": "fix_issues",
     "autofix": "fix_issues",
     "lint_fix": "fix_issues",
+    # v0.7 #2 段落排版 / 文本框自适应；#3 分节
+    "paragraph_format": "paragraph_format",
+    "format_paragraphs": "paragraph_format",
+    "set_text_fit": "set_text_fit",
+    "text_fit": "set_text_fit",
+    "set_sections": "set_sections",
+    "sections": "set_sections",
+    # v0.7 #1 形状样式 / 图片编辑 / 表格样式 / 画形状与线条 / 组合 / 表格转图表 / 大纲生成页面
+    "set_shape_style": "set_shape_style",
+    "shape_style": "set_shape_style",
+    "style_shape": "set_shape_style",
+    "edit_picture": "edit_picture",
+    "picture_edit": "edit_picture",
+    "crop_picture": "edit_picture",
+    "table_style": "table_style",
+    "style_table": "table_style",
+    "add_shape": "add_shape",
+    "insert_shape": "add_shape",
+    "draw_shape": "add_shape",
+    "add_line": "add_line",
+    "insert_line": "add_line",
+    "add_connector": "add_line",
+    "group_objects": "group_objects",
+    "group_shapes": "group_objects",
+    "ungroup": "ungroup",
+    "ungroup_objects": "ungroup",
+    "ungroup_shapes": "ungroup",
+    "chart_from_table": "chart_from_table",
+    "table_to_chart": "chart_from_table",
+    "table_chart": "chart_from_table",
+    "add_outline_slides": "add_outline_slides",
+    "outline_slides": "add_outline_slides",
+    "from_outline": "add_outline_slides",
 }
 
 
@@ -1983,6 +2093,19 @@ def _apply_slide_patches(
             _move_sld_id(prs, len(anchors), new_index)  # 新页追加在末尾，先建后移
             anchors.insert(new_index, position - 0.5)
             touched.add(new_index)
+        elif action == "add_outline_slides":
+            # v0.7：按 Markdown 大纲批量建页（沿用文稿的版式与主题）。大纲与参数先校验，
+            # 非法时文稿还没动；新页整块插到 after_slide 之后（None = 追加到末尾）
+            spec, after, cover = _outline_plan(patch, n_orig)
+            current_after = None if after is None else current_index(after, "after_slide")
+            _append_outline_slides(prs, spec, current_after, cover)
+            insert_at = n_orig if after is None else after + 1
+            new_index = insertion_index(insert_at)
+            for offset in range(len(spec)):
+                anchors.insert(new_index + offset, insert_at - 0.5)
+            # 其后页序整体后移、新页的 part 名可能落在旧槽位：全部页索引都算触达，
+            # 不让 passthrough 按原字节回填任何一页
+            touched.update(range(len(prs.slides)))
         else:
             raise PatchError(f"unsupported slide action: {action}")
     return touched
@@ -2938,6 +3061,88 @@ def _apply_replace_image(slide, shape, merged: Dict[str, Any]) -> None:
     blip.set(qn("r:embed"), rId)
 
 
+def _blips_by_image_part(part) -> Dict[str, List[Any]]:
+    """part（页/版式/母版）内全部 a:blip 按 rEmbed 归组：{rId: [blip, ...]}。
+
+    r:link 外链图没有 image part，跳过；rId 解析不到目标 part 的也跳过。
+    """
+    groups: Dict[str, List[Any]] = {}
+    for blip in part._element.iter(qn("a:blip")):
+        rid = blip.get(qn("r:embed"))
+        if not rid:
+            continue
+        try:
+            related = part.related_part(rid)
+        except Exception:  # noqa: BLE001 — 悬空 rId 等同没有 image part
+            continue
+        if getattr(related, "sha1", None) is None:
+            continue
+        groups.setdefault(rid, []).append(blip)
+    return groups
+
+
+def _apply_replace_image_all(
+    prs, slide, shape, merged: Dict[str, Any], patch: Dict[str, Any]
+) -> Set[int]:
+    """v0.7 #4：换 logo——全稿同一张图片一并替换（all_occurrences=true）。
+
+    以源图片 image part 的 SHA-1 为「同一张图」的判据：同一包内 python-pptx 按
+    内容去重 image part，所以同一张图在所有页/版式/母版上共享同一个 part。
+    每个受影响的 part 各自 get_or_add_image_part（同样按内容去重）拿到自己的
+    rId，再把匹配的 a:blip/@rEmbed 改指过去；帧的位置尺寸不动。版式/母版的改动
+    不计入 slide 触达（passthrough 只还原 slide part）。返回 XML 变化的页索引。
+    """
+    import io
+
+    if str(getattr(shape, "shape_type", "")).find("PICTURE") < 0:
+        raise PatchError(f"shape 不是图片对象：{merged.get('shape_id')}")
+    data = _decode_image_payload(merged)
+    source_blip = shape._element.blipFill.blip
+    source_rid = source_blip.get(qn("r:embed"))
+    if not source_rid:
+        raise PatchError("源图片是外部链接图（r:link），无法按内容匹配全稿替换")
+    try:
+        source_sha1 = slide.part.related_part(source_rid).sha1
+    except Exception as exc:  # noqa: BLE001
+        raise PatchError("源图片缺少 image part，无法按内容匹配全稿替换") from exc
+
+    containers = [(page.part, index) for index, page in enumerate(prs.slides)]
+    for master in prs.slide_masters:
+        containers.append((master.part, None))
+        for layout in master.slide_layouts:
+            containers.append((layout.part, None))
+
+    touched: Set[int] = set()
+    replaced = 0
+    for part, slide_index in containers:
+        matching = {
+            rid: blips for rid, blips in _blips_by_image_part(part).items()
+            if part.related_part(rid).sha1 == source_sha1
+        }
+        if not matching:
+            continue
+        image_part, new_rid = part.get_or_add_image_part(io.BytesIO(data))
+        for rid, blips in matching.items():
+            for blip in blips:
+                blip.set(qn("r:embed"), new_rid)
+                replaced += 1
+            try:
+                # 换指后该 rId 已无引用：删掉旧关系，旧图不再进包
+                part.drop_rel(rid)
+            except Exception:  # noqa: BLE001 — 残留关系不影响结果
+                pass
+        if slide_index is not None:
+            touched.add(slide_index)
+
+    meta = patch.get("meta")
+    if not isinstance(meta, dict):
+        meta = {}
+        patch["meta"] = meta
+    meta["replaced"] = replaced
+    meta["slides"] = sorted(touched)
+    return touched
+
+
 _COLOR_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
 
 
@@ -3447,12 +3652,23 @@ _PROPS_FIELD_ALIASES = {
 
 MAX_ALT_TEXT_CHARS = 1000
 
+# agent 的操作对象自带这些元数据（UI / auto_apply 把整份 op 原样交给 /apply）：
+# 它们不是文档属性——尤其 description，别当成 comments 的别名写进 core.xml
+_PROPS_META_KEYS = frozenset((
+    "action", "payload", "label", "slide_index", "shape_id", "pages",
+    "id", "source", "type", "meta", "before", "description", "reason", "note", "scope",
+))
+
 
 def _op_edit_props(prs, merged: Dict[str, Any], n_orig: int) -> Set[int]:
     core = prs.core_properties
+    nested = merged.get("props")
+    if isinstance(nested, dict) and nested:
+        # v0.7：字段也可以收在 props 对象里（{"action":"edit_props","props":{"title":"…"}}）
+        merged = {**{key: value for key, value in merged.items() if key != "props"}, **nested}
     updates: Dict[str, Any] = {}
     for key, value in merged.items():
-        if key in ("action", "payload", "label", "slide_index", "shape_id", "pages"):
+        if key in _PROPS_META_KEYS:
             continue
         field = _PROPS_FIELD_ALIASES.get(str(key).strip().lower()) or \
             _PROPS_FIELD_ALIASES.get(str(key).strip())
@@ -3658,6 +3874,521 @@ def merge_slides_from_file(
     return len(page_indexes), set(range(position, position + len(page_indexes)))
 
 
+# ---------- v0.7 #2：段落排版 / 文本框自适应（接 text_layout 引擎） ----------
+# 引擎（services/text_layout.py）只管 TextFrame/bodyPr，不碰文件、不解析 shape_id；
+# 这里负责目标解析（与 edit 同一套 find_shape/find_table_cell）、参数挑选、
+# ValueError → PatchError（中文说明原样保留，/apply 回 4xx）与 meta 记录。
+
+_PARAGRAPH_FORMAT_KEYS = ("paragraphs", "line_spacing", "line_spacing_pt", "space_before_pt",
+                          "space_after_pt", "bullet", "bullet_char", "indent_level")
+_TEXT_FIT_KEYS = ("autofit", "word_wrap", "anchor", "margins_pt")
+
+
+def _engine_kwargs(merged: Dict[str, Any], keys: Tuple[str, ...]) -> Dict[str, Any]:
+    """从 patch（已合并 payload）里挑出引擎参数；None 一律不传（引擎把缺省当「不动」）。"""
+    return {key: merged.get(key) for key in keys if merged.get(key) is not None}
+
+
+def _record_meta(patch: Dict[str, Any], extra: Dict[str, Any]) -> None:
+    meta = patch.get("meta")
+    if not isinstance(meta, dict):
+        meta = {}
+        patch["meta"] = meta
+    meta.update(extra)
+
+
+def _layout_meta(result: Dict[str, Any]) -> Dict[str, Any]:
+    """引擎返回的 before/after/changed/summary 原样记进 op meta（apply 调用方可读）。"""
+    return {key: result[key] for key in ("changed", "summary", "before", "after")}
+
+
+def _apply_paragraph_format(patch: Dict[str, Any], merged: Dict[str, Any], frame) -> None:
+    """行距/段前段后/项目符号/缩进级别；frame 必须是 TextFrame（形状或表格单元格）。
+
+    changed == [] 是合法的 no-op（与当前排版一致），页面仍算触达（保真透传不回填）。
+    """
+    from .text_layout import format_paragraphs
+
+    try:
+        result = format_paragraphs(frame, **_engine_kwargs(merged, _PARAGRAPH_FORMAT_KEYS))
+    except ValueError as exc:  # 引擎的 ValueError → PatchError（4xx），中文说明原样透出
+        raise PatchError(str(exc)) from exc
+    _record_meta(patch, _layout_meta(result))
+
+
+def _apply_text_fit(patch: Dict[str, Any], merged: Dict[str, Any], shape) -> None:
+    """自动适应 / 换行 / 锚点 / 内边距（bodyPr 层）。只接普通文本形状，表格单元格在
+    _apply_one 的 cell_ref 分支已拒绝（表格的对齐/内边距由 a:tcPr 决定）。"""
+    from .text_layout import set_text_fit
+
+    try:
+        result = set_text_fit(shape, **_engine_kwargs(merged, _TEXT_FIT_KEYS))
+    except ValueError as exc:
+        raise PatchError(str(exc)) from exc
+    _record_meta(patch, _layout_meta(result))
+
+
+# ---------- v0.7 #3：分节（PowerPoint sections → presentation.xml 的 p14:sectionLst） ----------
+# p:extLst 必须是 p:presentation 的最后一个子元素；分节挂在
+# p:ext uri="{521415D9-36F7-43E2-AB2F-B90AF26B5E84}" 下的 p14:sectionLst 里，
+# 每个 p14:section 带唯一 GUID 的 id 和 p14:sldIdLst（引用 p:sldId/@id）。
+
+SECTION_EXT_URI = "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"
+_P14_NS = "http://schemas.microsoft.com/office/powerpoint/2010/main"
+MAX_SECTION_NAME_CHARS = 80
+MAX_SECTIONS = 60
+
+
+def _p14(tag: str) -> str:
+    return "{%s}%s" % (_P14_NS, tag)
+
+
+def _normalize_sections(sections: Any, total_slides: int) -> List[Tuple[str, List[int]]]:
+    """校验分节定义 → [(name, 0-based 页索引列表)]；sections=[] 表示删除全部分节。
+
+    分节必须连续覆盖全部页面且顺序一致：第 1 节从第 1 页开始，每节紧接上一节。
+    pages 走 parse_slide_spec（1-based："1-3" / "1,3,5" / [4,5]），"all" 表示从当前
+    位置到末尾的全部页面；名称非空、≤80 字符且唯一。
+    """
+    if not isinstance(sections, list):
+        raise PatchError(f"set_sections 需要 sections 列表（收到 {type(sections).__name__}）")
+    if len(sections) > MAX_SECTIONS:
+        raise PatchError(f"分节过多（最多 {MAX_SECTIONS} 节）")
+    if not sections:
+        return []  # 取消全部分节：任何页数都合法
+    normalized: List[Tuple[str, List[int]]] = []
+    names: Set[str] = set()
+    position = 0
+    for ordinal, entry in enumerate(sections, start=1):
+        if not isinstance(entry, dict):
+            raise PatchError(f"第 {ordinal} 节需要是对象 {{name, pages}}")
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            raise PatchError(f"第 {ordinal} 节缺少 name")
+        if len(name) > MAX_SECTION_NAME_CHARS:
+            raise PatchError(
+                f"第 {ordinal} 节名称过长（最多 {MAX_SECTION_NAME_CHARS} 字符）：{name[:20]}…"
+            )
+        if name in names:
+            raise PatchError(f"分节名称重复：{name}")
+        names.add(name)
+        pages = entry.get("pages")
+        if isinstance(pages, str) and pages.strip().lower() == "all":
+            indices = list(range(position, total_slides))
+        elif pages is None:
+            raise PatchError(
+                f'第 {ordinal} 节「{name}」缺少 pages（如 "1-3"、[4,5] 或 "all"）'
+            )
+        else:
+            try:
+                indices = parse_slide_spec(pages, total_slides)
+            except PatchError as exc:
+                raise PatchError(f"第 {ordinal} 节「{name}」的 pages 无效：{exc}") from exc
+        if not indices:
+            raise PatchError(
+                f'第 {ordinal} 节「{name}」没有页面（pages={pages!r}；"all" 需前面还有未分配的页）'
+            )
+        if indices[0] != position:
+            raise PatchError(
+                f"分节必须连续覆盖全部 {total_slides} 页：第 {ordinal} 节应从第 {position + 1} 页开始"
+                f"（「{name}」收到第 {indices[0] + 1} 页）"
+            )
+        if indices != list(range(position, position + len(indices))):
+            raise PatchError(f"第 {ordinal} 节「{name}」的页码不连续（分节内页码必须连续）")
+        normalized.append((name, indices))
+        position += len(indices)
+    if position != total_slides:
+        raise PatchError(
+            f"分节必须连续覆盖全部 {total_slides} 页：第 {position + 1}–{total_slides} 页未分配"
+            '（最后一节可用 pages="all"）'
+        )
+    return normalized
+
+
+def _op_set_sections(prs, merged: Dict[str, Any]) -> Set[int]:
+    """写入/替换/清除全部分节；只改 presentation.xml，不触碰任何一页。"""
+    from lxml import etree
+
+    slide_ids = [str(sld_id.get("id")) for sld_id in prs.slides._sldIdLst]
+    sections = _normalize_sections(merged.get("sections"), len(slide_ids))
+    presentation = prs._element
+    ext_lst = presentation.find(qn("p:extLst"))
+    if ext_lst is not None:
+        for existing in ext_lst.findall(qn("p:ext")):
+            if existing.get("uri") == SECTION_EXT_URI:
+                ext_lst.remove(existing)  # 同 uri 只保留一份：先清旧再写新
+    if not sections:
+        if ext_lst is not None and len(ext_lst) == 0:
+            presentation.remove(ext_lst)  # 空的 extLst 没必要留
+        return set()
+    if ext_lst is None:
+        ext_lst = etree.SubElement(presentation, qn("p:extLst"))
+    else:
+        presentation.remove(ext_lst)
+        presentation.append(ext_lst)  # extLst 必须是 p:presentation 的最后一个子元素
+    ext = etree.SubElement(ext_lst, qn("p:ext"))
+    ext.set("uri", SECTION_EXT_URI)
+    section_lst = etree.SubElement(ext, _p14("sectionLst"), nsmap={"p14": _P14_NS})
+    for name, indices in sections:
+        node = etree.SubElement(section_lst, _p14("section"))
+        node.set("name", name)
+        node.set("id", "{%s}" % str(uuid.uuid4()).upper())
+        id_lst = etree.SubElement(node, _p14("sldIdLst"))
+        for index in indices:
+            etree.SubElement(id_lst, _p14("sldId")).set("id", slide_ids[index])
+    return set()  # 元数据不属于任何一页
+
+
+def read_sections(prs) -> List[Dict[str, Any]]:
+    """读取 PowerPoint 分节 → [{"name": str, "slides": [0-based 页索引]}]。
+
+    没有分节返回 []。按 p:sldId/@id 对回页序；不在任何分节里的页不出现。
+    """
+    order = {str(sld_id.get("id")): index for index, sld_id in enumerate(prs.slides._sldIdLst)}
+    sections: List[Dict[str, Any]] = []
+    for ext in prs._element.iter(qn("p:ext")):
+        if ext.get("uri") != SECTION_EXT_URI:
+            continue
+        for node in ext.iter(_p14("section")):
+            slides: List[int] = []
+            for sld_id in node.iter(_p14("sldId")):
+                index = order.get(str(sld_id.get("id")))
+                if index is not None and index not in slides:
+                    slides.append(index)
+            sections.append({"name": str(node.get("name") or ""), "slides": slides})
+    return sections
+
+
+# ---------- v0.7 #1：形状样式 / 图片编辑 / 表格样式 / 画形状与线条 / 组合 / 表格转图表 / 大纲建页 ----------
+# 引擎（shape_style / picture_edit / table_style / shapes_draw / chart_build / outline）只管
+# python-pptx 对象与 OOXML，不碰文件、不解析 shape_id；这里负责目标解析（与 edit 同一套
+# find_shape / find_table_cell）、参数挑选、ValueError → PatchError（引擎的中文说明原样
+# 保留，/apply 回 4xx）与 meta 记录。新对象的 id 记成 s{n}_id{m}（与 parser 同一套命名），
+# 调用方下一轮可直接拿它继续编辑。
+
+_SHAPE_STYLE_KEYS = ("fill", "line", "shadow", "corner_radius", "rotation", "flip_h", "flip_v")
+_PICTURE_EDIT_KEYS = ("crop", "rounded", "border", "reset")
+_TABLE_STYLE_KEYS = ("preset", "header_fill", "header_text_color", "body_fill", "band_fill", "band",
+                     "bold_header", "border", "first_col")
+MAX_GROUP_MEMBERS = 50
+MAX_OUTLINE_CHARS = 20000
+MAX_OUTLINE_SLIDES = 100
+
+
+def _object_id(slide_index: int, shape_id: Any) -> str:
+    return f"s{int(slide_index)}_id{int(shape_id)}"
+
+
+def _run_engine(patch: Dict[str, Any], function, meta_keys: Tuple[str, ...], **kwargs) -> Any:
+    """调 v0.7 引擎：ValueError → PatchError（中文说明原样保留），返回值里 meta_keys 记进 patch.meta。"""
+    try:
+        result = function(**kwargs)
+    except ValueError as exc:
+        raise PatchError(str(exc)) from exc
+    if isinstance(result, dict):
+        _record_meta(patch, {key: result[key] for key in meta_keys if key in result})
+    return result
+
+
+def _graphic_kind(shape) -> Optional[str]:
+    """表格 / 图表 / SmartArt / 组合：这几类没有可写样式的 spPr（graphicFrame、grpSp）。"""
+    if getattr(shape, "has_table", False):
+        return "table"
+    if getattr(shape, "has_chart", False):
+        return "chart"
+    tag = str(getattr(getattr(shape, "_element", None), "tag", "")).rsplit("}", 1)[-1]
+    if tag == "grpSp":
+        return "group"
+    if tag == "graphicFrame":
+        diagram_rel_ids = "{http://schemas.openxmlformats.org/drawingml/2006/diagram}relIds"
+        is_smartart = getattr(shape, "_element", None).find(".//" + diagram_rel_ids) is not None
+        return "smartart" if is_smartart else "frame"
+    return None
+
+
+# 样式参数里「无填充 / 无描边」的简写（引擎只认 {"type": "none"} / {"none": true} 对象写法）
+_NO_STYLE_WORDS = ("none", "no_fill", "nofill", "no_line", "transparent", "无填充", "无描边")
+_SHADOW_WORDS = {"on": True, "true": True, "1": True, "yes": True, "off": False, "false": False, "0": False, "no": False}
+
+
+def _is_scheme_color(value: str) -> bool:
+    from . import shape_style
+
+    return bool(shape_style._SCHEME_LOOKUP.get(re.sub(r"[\s_-]+", "", value).lower()))
+
+
+def _style_shorthand(name: str, value: Any) -> Any:
+    """样式参数的简写归一（引擎只认对象写法；agent 侧与 /apply 直通共用同一套）：
+    shadow: true → {"on": true}；fill: "none" → {"type": "none"}；line / border: false 或 "none" →
+    {"none": true}；fill: "accent1" → 主题色。纯色字符串（"1A1A2E"）引擎自己认，原样交回。"""
+    if name == "shadow":
+        if isinstance(value, bool):
+            return {"on": value}
+        if isinstance(value, str) and value.strip().lower() in _SHADOW_WORDS:
+            return {"on": _SHADOW_WORDS[value.strip().lower()]}
+        return value
+    if isinstance(value, str) and value.strip().lower() in _NO_STYLE_WORDS:
+        return {"type": "none"} if name == "fill" else {"none": True}
+    if name != "fill" and value is False:
+        return {"none": True}
+    if name == "fill" and isinstance(value, str) and _is_scheme_color(value):
+        return {"type": "scheme", "value": value.strip()}
+    return value
+
+
+def _colour_shorthand(value: Any) -> Any:
+    """表格颜色简写："accent1" 这类主题色名 → {"type": "scheme", "value": …}；其余原样交回。"""
+    if isinstance(value, str) and _is_scheme_color(value):
+        return {"type": "scheme", "value": value.strip()}
+    return value
+
+
+def _style_kwargs(merged: Dict[str, Any], keys: Tuple[str, ...]) -> Dict[str, Any]:
+    """样式参数挑选 + 简写归一（fill / line / shadow 与表格颜色）。"""
+    kwargs = _engine_kwargs(merged, keys)
+    for name in ("fill", "line", "shadow"):
+        if name in kwargs:
+            kwargs[name] = _style_shorthand(name, kwargs[name])
+    for name in ("header_fill", "header_text_color", "body_fill", "band_fill"):
+        if name in kwargs:
+            kwargs[name] = _colour_shorthand(kwargs[name])
+    return kwargs
+
+
+def _apply_shape_style(patch: Dict[str, Any], merged: Dict[str, Any], shape, shape_id: str) -> None:
+    from . import shape_style
+
+    kind = _graphic_kind(shape)
+    if kind == "group":
+        raise PatchError(
+            f"set_shape_style 不支持组合对象：{shape_id}；请对组内成员逐个设置（read_slides 可取组内 shape_id）"
+        )
+    if kind == "table":
+        raise PatchError(f"set_shape_style 不支持表格：{shape_id}；表格样式请用 table_style")
+    if kind == "chart":
+        raise PatchError(f"set_shape_style 不支持图表对象：{shape_id}")
+    if kind is not None:
+        raise PatchError(f"set_shape_style 不支持该图形框对象（SmartArt / OLE 等）：{shape_id}")
+    _run_engine(
+        patch, shape_style.set_shape_style, ("before", "after", "changed"),
+        shape=shape, **_style_kwargs(merged, _SHAPE_STYLE_KEYS),
+    )
+
+
+def _apply_edit_picture(patch: Dict[str, Any], merged: Dict[str, Any], shape, shape_id: str) -> None:
+    from pptx.shapes.picture import Picture
+
+    from . import picture_edit
+
+    if not isinstance(shape, Picture):
+        raise PatchError(
+            f"edit_picture 只能作用于图片对象：{shape_id} 不是图片；请用 inspect_shapes 确认 shape_id"
+        )
+    kwargs = _engine_kwargs(merged, _PICTURE_EDIT_KEYS)
+    if "border" in kwargs:
+        kwargs["border"] = _style_shorthand("border", kwargs["border"])
+    _run_engine(patch, picture_edit.edit_picture, ("before", "after", "changed"), shape=shape, **kwargs)
+
+
+def _apply_table_style(patch: Dict[str, Any], merged: Dict[str, Any], frame, shape_id: str) -> None:
+    from . import table_style
+
+    if frame is None or not getattr(frame, "has_table", False):
+        raise PatchError(
+            f"table_style 需要表格对象：{shape_id} 不是表格；"
+            "请用 read_slides / read_table 找到表格 shape_id（如 s3_id5，单元格 id 也可以）"
+        )
+    kwargs = _style_kwargs(merged, _TABLE_STYLE_KEYS)
+    if not kwargs:
+        raise PatchError(
+            "table_style 至少提供一个参数（preset 或 header_fill / header_text_color / body_fill / "
+            "band_fill / band / bold_header / border / first_col）"
+        )
+    _run_engine(patch, table_style.style_table, ("before", "after", "changed", "cells_styled"),
+                table=frame.table, **kwargs)
+
+
+def _apply_add_shape(patch: Dict[str, Any], merged: Dict[str, Any], slide, slide_index: int) -> None:
+    from . import shape_style, shapes_draw
+
+    if merged.get("kind") is None:
+        raise PatchError("add_shape 需要 kind（如 rectangle / rounded_rectangle / ellipse / right_arrow，中文别名亦可）")
+    shape, info = _run_engine(
+        patch, shapes_draw.add_shape, (), slide=slide,
+        **_engine_kwargs(merged, ("kind", "bbox_emu", "bbox_frac", "text", "name")),
+    )
+    style = _style_kwargs(merged, ("fill", "line", "shadow", "corner_radius"))
+    if style:
+        # 可选样式键：建完立刻套上；样式非法时整次 apply 作废（文件还没写）
+        _run_engine(patch, shape_style.set_shape_style, (), shape=shape, **style)
+    _record_meta(patch, {
+        "shape_id": _object_id(slide_index, info["shape_id"]),
+        "name": info["name"],
+        "bbox_emu": dict(info["bbox_emu"]),
+    })
+
+
+def _apply_add_line(patch: Dict[str, Any], merged: Dict[str, Any], slide, slide_index: int) -> None:
+    from . import shapes_draw
+
+    endpoints = {key: merged.get(key) for key in ("x1_emu", "y1_emu", "x2_emu", "y2_emu")}
+    bbox = merged.get("bbox_emu")
+    if not any(value is not None for value in endpoints.values()) and isinstance(bbox, dict):
+        # 没给端点、给了外框：按左上 → 右下的对角线画（与前端卡片对 add_line 的读法一致）
+        endpoints = {
+            "x1_emu": bbox.get("x"), "y1_emu": bbox.get("y"),
+            "x2_emu": None if bbox.get("x") is None or bbox.get("w") is None else bbox["x"] + bbox["w"],
+            "y2_emu": None if bbox.get("y") is None or bbox.get("h") is None else bbox["y"] + bbox["h"],
+        }
+    _conn, info = _run_engine(
+        patch, shapes_draw.add_line, (), slide=slide, **endpoints,
+        **_engine_kwargs(merged, ("color", "width_pt", "dash", "head", "tail")),
+    )
+    _record_meta(patch, {"shape_id": _object_id(slide_index, info["shape_id"]), "name": info["name"]})
+
+
+def _apply_group_objects(patch: Dict[str, Any], merged: Dict[str, Any], slide, slide_index: int) -> None:
+    from . import shapes_draw
+
+    raw_ids = merged.get("shape_ids")
+    if isinstance(raw_ids, (str, bytes)) or not isinstance(raw_ids, (list, tuple)):
+        raise PatchError(f"group_objects 需要 shape_ids 列表（本页顶层对象 id，2–{MAX_GROUP_MEMBERS} 个）")
+    ids: List[str] = []
+    for value in raw_ids:
+        sid = str(value or "").strip()
+        if not sid:
+            raise PatchError("group_objects 的 shape_ids 含空 id")
+        if sid not in ids:
+            ids.append(sid)
+    if not 2 <= len(ids) <= MAX_GROUP_MEMBERS:
+        raise PatchError(f"group_objects 需要 2–{MAX_GROUP_MEMBERS} 个对象（收到 {len(ids)} 个）")
+    shapes = []
+    for sid in ids:
+        target = find_shape(slide, sid)
+        if target is None:
+            raise PatchConflict(f"shape not found: {sid}")
+        shapes.append(target)
+    _group, info = _run_engine(
+        patch, shapes_draw.group_shapes, (), slide=slide, shapes=shapes,
+        **_engine_kwargs(merged, ("name",)),
+    )
+    _record_meta(patch, {"group_id": _object_id(slide_index, info["group_id"]), "members": ids})
+
+
+def _apply_ungroup(patch: Dict[str, Any], shape, shape_id: str, slide_index: int) -> None:
+    from pptx.shapes.group import GroupShape
+
+    from . import shapes_draw
+
+    if not isinstance(shape, GroupShape):
+        raise PatchError(
+            f"ungroup 需要组合对象：{shape_id} 不是组合；请用 inspect_shapes 确认 kind=group 的 shape_id"
+        )
+    _freed, info = _run_engine(patch, shapes_draw.ungroup, (), group=shape)
+    _record_meta(patch, {
+        "freed": [_object_id(slide_index, member) for member in info["freed"]],
+        "scaled": info["scaled"],
+    })
+
+
+def _apply_chart_from_table(patch: Dict[str, Any], merged: Dict[str, Any], slide, slide_index: int) -> None:
+    from . import chart_build
+
+    table_id = str(merged.get("table_shape_id") or merged.get("shape_id") or "").strip()
+    cell_ref = parse_cell_id(table_id)
+    frame_id = cell_ref[0] if cell_ref else table_id
+    parsed = parse_shape_id(frame_id)
+    if parsed and parsed[0] != slide_index:
+        raise PatchError(
+            f"table_shape_id 与 slide_index 不一致：{frame_id} 在第 {parsed[0]} 页（0-based），"
+            f"收到 slide_index={slide_index}"
+        )
+    frame = find_shape(slide, frame_id)
+    if frame is None or not getattr(frame, "has_table", False):
+        raise PatchError(
+            "chart_from_table 需要表格对象：table_shape_id 不是本页表格（如 s3_id5；给该表的单元格 id 也可以）"
+        )
+    result = _run_engine(
+        patch, chart_build.chart_from_table, (), slide=slide, table=frame.table,
+        build_chart=chart_build.adapt_native_chart(_add_native_chart),
+        chart_type=merged.get("chart_type"),
+        **_engine_kwargs(merged, ("bbox_emu", "position", "gap_emu", "width_emu", "height_emu",
+                                  "title", "categories_from", "replace_table")),
+    )
+    _record_meta(patch, {
+        "chart_shape_id": _object_id(slide_index, result["chart_shape_id"]),
+        "categories": result["categories"],
+        "series": result["series"],
+        "position": result["position"],
+        "warnings": list(result["warnings"]),
+    })
+
+
+def _patch_flag(raw: Any, label: str, default: bool) -> bool:
+    """布尔参数：缺省取 default；接受 bool、0/1 与 true/false 字符串。"""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        if text in ("true", "1", "yes", "on", "是"):
+            return True
+        if text in ("false", "0", "no", "off", "否"):
+            return False
+    raise PatchError(f"{label} 必须是布尔值（true/false）")
+
+
+def _outline_plan(patch: Dict[str, Any], n_orig: int) -> Tuple[List[Dict[str, Any]], Optional[int], bool]:
+    """add_outline_slides 的参数校验 → (逐页规格, after_slide, cover)；不改文稿。
+
+    大纲用 outline.parse_outline 解析：空大纲 / 非法 Markdown 在这里就报 PatchError，
+    调用方据此保证「坏大纲不动文稿」。
+    """
+    from . import outline as outline_mod
+
+    payload = patch.get("payload") if isinstance(patch.get("payload"), dict) else {}
+    merged = {**patch, **payload}
+    markdown = merged.get("outline")
+    if markdown is None:
+        markdown = merged.get("markdown")
+    if not isinstance(markdown, str) or not markdown.strip():
+        raise PatchError("add_outline_slides 需要 outline（Markdown 大纲：# / ## / ### 标题各起一页）")
+    if len(markdown) > MAX_OUTLINE_CHARS:
+        raise PatchError(f"outline 过长（最多 {MAX_OUTLINE_CHARS} 字符，收到 {len(markdown)}）")
+    try:
+        spec = outline_mod.parse_outline(markdown)
+    except ValueError as exc:
+        raise PatchError(str(exc)) from exc
+    if len(spec) > MAX_OUTLINE_SLIDES:
+        raise PatchError(
+            f"outline 页数过多（最多 {MAX_OUTLINE_SLIDES} 页，收到 {len(spec)} 页），请拆分后分批生成"
+        )
+    raw_after = merged.get("after_slide")
+    after: Optional[int] = None
+    if raw_after is not None and not (isinstance(raw_after, str) and not raw_after.strip()):
+        if isinstance(raw_after, bool) or (isinstance(raw_after, float) and not raw_after.is_integer()):
+            raise PatchError("after_slide 必须是 0-based 整数页码，或 null（追加到末尾）")
+        try:
+            after = int(raw_after)
+        except (TypeError, ValueError):
+            raise PatchError("after_slide 必须是 0-based 整数页码，或 null（追加到末尾）") from None
+        if after < 0 or after >= n_orig:
+            raise PatchError(f"after_slide 超出范围：{after}（文稿共 {n_orig} 页，0-based）")
+    return spec, after, _patch_flag(merged.get("cover"), "cover", True)
+
+
+def _append_outline_slides(prs, spec: List[Dict[str, Any]], after_slide: Optional[int], cover: bool) -> None:
+    from . import outline as outline_mod
+
+    try:
+        outline_mod.append_outline_slides(prs, spec, after_slide=after_slide, cover=cover)
+    except ValueError as exc:
+        raise PatchError(str(exc)) from exc
+
+
 def _apply_deck_patches(
     prs, patches: List[Dict[str, Any]], n_orig: int
 ) -> Set[int]:
@@ -3690,6 +4421,8 @@ def _apply_deck_patches(
             touched.update(_op_edit_props(prs, merged, n_orig))
         elif action == "fix_issues":
             touched.update(_op_fix_issues(prs, merged, n_orig))
+        elif action == "set_sections":
+            touched.update(_op_set_sections(prs, merged))  # 只改 presentation.xml
         else:
             raise PatchError(f"unsupported bulk action: {action}")
     return touched
@@ -3718,6 +4451,9 @@ def apply_patches_to_file(
             raise PatchError("patch must be an object")
         _validate_patch_sizes(patch)
         action = _canonical_action(patch)
+        if action == "add_outline_slides":
+            # 大纲先校验（空 / 非法 / 页数超限）：任何补丁都还没应用，源文件原样不动
+            _outline_plan(patch, n_orig)
         if action in SLIDE_ACTIONS:
             slide_patches.append(patch)
         elif action in DECK_ACTIONS:

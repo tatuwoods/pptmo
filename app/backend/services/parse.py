@@ -445,6 +445,25 @@ def parse_pptx(pptx_path: Path | str) -> Tuple[List[Dict[str, Any]], Dict[str, A
         shape_id = _shape_id(slide_index, shape, current_seq)
         kind = _shape_kind(shape)
         name = getattr(shape, "name", None)
+        # v0.7：带文本框但没有文字的形状（色块、箭头、空文本框）按「形状」处理并进 objects。
+        # 在此之前它们不在 objects 里、kind 又是 text，read 工具的 visuals 也不列，
+        # set_shape_style / group_objects 就找不到目标。空占位符放映时不显示，照旧不收。
+        has_text_frame = bool(getattr(shape, "has_text_frame", False))
+        is_placeholder = bool(getattr(shape, "is_placeholder", False))
+        if kind == "text" and not is_placeholder and not str(getattr(shape, "text", "") or "").strip():
+            kind = "shape"
+        prst = ""
+        try:
+            geom = shape._element.spPr.find(qn("a:prstGeom"))
+            prst = str(geom.get("prst") or "") if geom is not None else "custom"
+        except Exception:
+            prst = ""
+        # 底层 XML 标签名（sp / pic / cxnSp / graphicFrame / grpSp）：删除等操作据此区分
+        # 「普通形状/线条」和嵌入对象、媒体——没有文字的形状只出现在 elements 里
+        try:
+            tag = str(getattr(shape, "_element", None).tag).rsplit("}", 1)[-1]
+        except Exception:
+            tag = ""
         elements.append(
             {
                 "slide_index": slide_index,
@@ -452,6 +471,7 @@ def parse_pptx(pptx_path: Path | str) -> Tuple[List[Dict[str, Any]], Dict[str, A
                 "shape_index": current_seq,
                 "name": name,
                 "kind": kind,
+                "tag": tag,
                 "bbox_emu": bbox,
                 "grouped": grouped,
                 "parent_shape_id": parent_shape_id,
@@ -579,13 +599,35 @@ def parse_pptx(pptx_path: Path | str) -> Tuple[List[Dict[str, Any]], Dict[str, A
                 }
             )
             return
-        if not getattr(shape, "has_text_frame", False):
-            return
         try:
-            text = str(shape.text or "").replace("\v", "\n")
+            text = str(shape.text or "").replace("\v", "\n") if has_text_frame else ""
         except Exception:
-            return
+            text = ""
         if not text.strip():
+            # 没有文字的普通形状（色块、箭头、线条）：kind=shape、text 为空，
+            # 这样才能被选中、改样式、组合、删除；空占位符不收（放映与导出都不显示）。
+            if is_placeholder:
+                return
+            objects.append(
+                {
+                    "slide_index": slide_index,
+                    "shape_index": current_seq,
+                    "shape_id": shape_id,
+                    "shape_name": name,
+                    "kind": "shape",
+                    "text": "",
+                    "bbox_emu": bbox,
+                    "slide_size_emu": slide_size,
+                    "grouped": grouped,
+                    "parent_shape_id": parent_shape_id,
+                    "group_path": list(group_path),
+                    "deletable": not grouped,
+                    "movable": not grouped,
+                    "resizable": not grouped,
+                    "has_text_frame": has_text_frame,
+                    **({"prst": prst} if prst else {}),
+                }
+            )
             return
         info = _font_info(shape, None if grouped else prs.slides[slide_index])
         objects.append(

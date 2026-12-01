@@ -185,7 +185,7 @@ def _sanitize_detail(text: Any) -> str:
     return clean
 
 
-app = FastAPI(title="PPT Light", version="0.6.0", docs_url="/api/docs-ui", openapi_url="/api/openapi.json")
+app = FastAPI(title="PPT Light", version="0.7.0", docs_url="/api/docs-ui", openapi_url="/api/openapi.json")
 app.add_middleware(GZipMiddleware, minimum_size=1500)
 app.add_middleware(
     CORSMiddleware,
@@ -725,10 +725,11 @@ def health():
     return {
         "ok": True,
         "service": "ppt-light",
-        "version": "0.6.0",
+        "version": "0.7.0",
         "ai_configured": bool(os.getenv("DEEPSEEK_API_KEY", "").strip()),
         "ai_model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
-        "libreoffice": bool(shutil.which("soffice") or shutil.which("libreoffice")),
+        # 与渲染回退用同一套查找规则（PATH 之外还认 macOS 应用包内路径）
+        "libreoffice": render._soffice_path() is not None,
         "docs": len(storage.list_docs()),
         "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
     }
@@ -1008,6 +1009,8 @@ def chat(doc_id: str, body: ChatIn, x_doc_password: Optional[str] = Header(defau
                 auto_apply=bool(body.auto_apply),
                 undo_last=lambda base_version: _agent_undo(doc_id, base_version),
                 vision_check=lambda slides: _agent_vision_check(doc_id, slides),
+                # v0.7: inspect_xml reads the real part XML; without the file the tool stays inert
+                pptx_path=storage.current_path(doc_id),
             )
         except Exception as exc:
             message_text = str(exc) or "Agent 执行失败"
@@ -1578,6 +1581,26 @@ def doc_health(doc_id: str, x_doc_password: Optional[str] = Header(default=None,
 
     report = health_mod.health_report(storage.current_path(doc_id))
     return {"doc_id": doc_id, "version_id": _version_id(meta), **report}
+
+
+@app.get("/api/docs/{doc_id}/sections")
+def doc_sections(
+    doc_id: str, x_doc_password: Optional[str] = Header(default=None, alias="X-Doc-Password")
+):
+    """v0.7：读取文稿分节（PowerPoint 大纲窗格里的「节」）。
+
+    分节只记录在 presentation.xml 里，不落在任何一页的 part 上，所以不进 objects；
+    修改走 set_sections 操作，这里只读，供界面和 agent 核对。"""
+    meta = storage.load_meta(doc_id)
+    _assert_doc_open(meta, x_doc_password)
+    from pptx import Presentation as _Presentation
+
+    prs = _Presentation(str(storage.current_path(doc_id)))
+    return {
+        "doc_id": doc_id,
+        "version_id": _version_id(meta),
+        "sections": edits.read_sections(prs),
+    }
 
 
 # ---------- v0.6 #8：整稿重主题预览安全网 ----------
@@ -2957,6 +2980,557 @@ def slide_image(doc_id: str, slide_index: int, v: Optional[str] = None, thumb: b
         path,
         media_type="image/png",
         headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
+# ---------- v0.7：AI 文案改写 / 一致性检查 / 大纲新建文稿 / 交付格式导出 ----------
+
+# 16:9，与 samples/demo.pptx 一致（python-pptx 自带模板是 4:3）
+WIDE_SLIDE_EMU = (12192000, 6858000)
+DEFAULT_OUTLINE_TITLE = "大纲稿"
+REWRITE_MAX_OPERATIONS = 100  # ApplyIn 与 edits.apply_patches_to_file 的单批上限
+# stream_chat_json 只认顶层 JSON 对象，而规划器的文本模式提示要的是 JSON 数组：
+# 追加这句让模型把数组包进 items 键下（规划器的解析器认这层包装）
+REWRITE_WRAP_INSTRUCTION = (
+    "\n输出包装：最外层必须是一个 JSON 对象，把结果数组放在 items 键下返回，"
+    '形如 {"items": [{"id": "对象 id", "text": "新文本"}]}；数组元素与上述规则完全一致。'
+)
+# 受保护对象（页码 / 页脚 / logo）：与 agent._OperationStore._protected_text 同一规则。
+# 后者是绑定在 agent 对话状态上的方法（依赖本轮指令），这里保留一份等价实现给非对话入口用
+_PROTECTED_NAME_TOKENS = ("logo", "标志", "標誌", "页脚", "頁腳", "footer", "页码", "頁碼")
+
+
+def _is_protected_object(obj: Dict[str, Any]) -> bool:
+    """页码 / 页脚 / logo 类文本对象：批量改写与一致性修复一律跳过。"""
+    if obj.get("kind") != "text":
+        return False
+    text = str(obj.get("text") or "").strip()
+    if agent.NUMBER_ONLY_RE.fullmatch(text):
+        return True
+    if ai.region_of(obj) == "页脚":
+        return True
+    name = str(obj.get("shape_name") or "").casefold()
+    return any(token in name for token in _PROTECTED_NAME_TOKENS)
+
+
+class RewriteIn(BaseModel):
+    mode: str = Field(min_length=1, max_length=20)
+    slides: Optional[List[int]] = None        # 0-based 页码；缺省整稿
+    shape_ids: Optional[List[str]] = None     # 对象 id；缺省不限
+    target_lang: Optional[str] = None         # translate 必填（目标语言）
+    tone: Optional[str] = None                # 语气 / 风格要求（自由文本）
+    total_minutes: Optional[float] = None     # 仅 notes：总时长（分钟），按各页文本量分摊
+
+
+@app.post("/api/docs/{doc_id}/rewrite")
+def rewrite_document(
+    doc_id: str,
+    body: RewriteIn,
+    x_doc_password: Optional[str] = Header(default=None, alias="X-Doc-Password"),
+):
+    """v0.7：整稿级文案批量改写——翻译 / 润色 / 精简 / 扩写 / 校对 / 讲稿。
+
+    只规划不落盘：可编辑文本分批交给模型，拿回候选文本做确定性校验，通过的变成
+    edit / edit_notes 操作草稿；用户照常在操作卡片里审阅，再 POST /apply。"""
+    from services import copyedit as copyedit_mod
+    from services import streaming  # 模块属性在调用时取：测试照常替换 stream_chat_json
+
+    with storage.lock_for(doc_id):  # objects 与版本号取同一快照：base_version 要和补丁对得上
+        meta = storage.load_meta(doc_id)
+        objects_payload = storage.load_objects(doc_id)
+    _assert_doc_open(meta, x_doc_password)
+    _assert_editable(meta)
+    total_slides = int(meta.get("slide_count") or objects_payload.get("slide_count") or 0)
+    if total_slides <= 0:
+        raise HTTPException(status_code=400, detail="文档没有可编辑页面")
+    for index in body.slides or []:
+        if index < 0 or index >= total_slides:
+            raise HTTPException(
+                status_code=400,
+                detail=f"页码超出范围：{index}（文档共 {total_slides} 页）",
+            )
+
+    llm_error: List[BaseException] = []
+    is_notes = body.mode.strip().lower() == "notes"
+
+    def call_llm(system_prompt: str, user_prompt: str) -> str:
+        """规划器的模型调用：走后端既有的 JSON 模式对话入口（与 agent 同一个函数，测试照常
+        替换 services.streaming.stream_chat_json）。
+
+        stream_chat_json 只认顶层 JSON 对象，而规划器的文本模式提示要的是 JSON 数组：
+        给系统提示追加一句「数组放进 items 键下」的包装要求（其余指令原样保留），再把
+        解析出的对象序列化交回规划器——它的解析器认 {"items": [...]} 包装。讲稿模式的
+        提示本来要的就是 {"notes": ...} 对象，不用包装。"""
+        if not is_notes:
+            system_prompt += REWRITE_WRAP_INSTRUCTION
+        try:
+            parsed, raw = streaming.stream_chat_json(
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.2,
+                max_tokens=4000,
+            )
+        except Exception as exc:
+            llm_error.append(exc)
+            raise
+        return json.dumps(parsed, ensure_ascii=False) if isinstance(parsed, (dict, list)) else str(raw or "")
+
+    try:
+        result = copyedit_mod.plan_rewrite(
+            objects_payload.get("objects", []),
+            mode=body.mode,
+            call_llm=call_llm,
+            slides=body.slides,
+            shape_ids=body.shape_ids,
+            target_lang=body.target_lang,
+            tone=body.tone,
+            is_protected=_is_protected_object,
+            deck_title=str(
+                meta.get("title")
+                or Path(str(meta.get("file_name") or "presentation.pptx")).stem
+            ),
+            total_minutes=body.total_minutes,
+        )
+    except ValueError as exc:
+        if llm_error:
+            # 规划器把模型异常包成 ValueError；还原成 502（与 ai.AIServiceError 的全局处理一致）
+            raise HTTPException(
+                status_code=502, detail=_sanitize_detail(str(llm_error[0])) or "AI 调用失败"
+            ) from exc
+        raise HTTPException(status_code=400, detail=_sanitize_detail(str(exc))) from exc
+
+    stats = dict(result.get("stats") or {})
+    if not int(stats.get("objects") or 0):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "所选页面没有可读文本，无法生成讲稿"
+                if result.get("mode") == "notes"
+                else "所选范围内没有可改写的文本"
+            ),
+        )
+    # /apply 单批最多 100 条：超出部分这一轮不返回，stats.remaining 说明还剩多少
+    operations = list(result.get("patches") or [])[:REWRITE_MAX_OPERATIONS]
+    remaining = len(result.get("patches") or []) - len(operations)
+    stats["remaining"] = remaining
+    return {
+        "mode": result["mode"],
+        "label": result["label"],
+        "operations": operations,
+        "skipped": list(result.get("skipped") or []),
+        "stats": stats,
+        "base_version": int(meta.get("version", 0)),
+        "truncated": bool(remaining),
+        "apply_hint": "分批应用，每批不超过 100 条" if remaining else None,
+    }
+
+
+@app.get("/api/docs/{doc_id}/consistency")
+def document_consistency(
+    doc_id: str,
+    x_doc_password: Optional[str] = Header(default=None, alias="X-Doc-Password"),
+):
+    """v0.7：整稿一致性检查——术语大小写 / 标点全半角 / 数字日期格式 / 中英文间距 /
+    重复标点 / 引号样式 / 省略号 / 残留占位符。
+
+    纯文本规则、不调模型。能机械修的 issue 合成「一个对象最多一条」edit 补丁
+    （patches），照常 POST /apply 应用；改法要人定的只在 suggestion 里说明。"""
+    from services import consistency as consistency_mod
+
+    with storage.lock_for(doc_id):
+        meta = storage.load_meta(doc_id)
+        objects_payload = storage.load_objects(doc_id)
+    _assert_doc_open(meta, x_doc_password)
+    objects = objects_payload.get("objects", [])
+    report = consistency_mod.check_consistency(objects, is_protected=_is_protected_object)
+    fixes = consistency_mod.apply_fixes(objects, report["issues"], is_protected=_is_protected_object)
+    return {
+        "issues": report["issues"],
+        "stats": report["stats"],
+        "score": report["score"],
+        "patches": fixes["patches"],
+        "objects_fixed": fixes["objects_fixed"],
+        "base_version": int(meta.get("version", 0)),
+    }
+
+
+def _pptx_has_macro(data: bytes) -> bool:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            return any(
+                name == "ppt/vbaProject.bin" or name.endswith("/vbaProject.bin")
+                for name in zf.namelist()
+            )
+    except zipfile.BadZipFile:
+        return False
+
+
+def _create_doc_from_pptx(pptx_path: Path, file_name: str, title: Optional[str] = None) -> Dict[str, Any]:
+    """把一份现成的 PPTX 落成新文档：解析 → 建文档 → 乱码修复 → v0 渲染。
+
+    落地步骤与 /api/docs/upload 相同（upload / import-images 里是各自内联的同一套）；
+    pptx_path 归调用方清理，任何一步失败都回滚已建的文档目录。"""
+    try:
+        _objects, parsed = parse.parse_pptx(pptx_path)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"无法解析 PPTX：{_sanitize_detail(exc)}") from exc
+    del _objects
+    if not parsed.get("slide_count"):
+        raise HTTPException(status_code=400, detail="PPTX 中没有幻灯片")
+    if parsed.get("truncated_slides"):
+        raise HTTPException(
+            status_code=413,
+            detail=f"页数超过解析上限（{os.getenv('PARSE_MAX_SLIDES', '500')} 页），已拒绝",
+        )
+    if parsed.get("truncated_shapes"):
+        raise HTTPException(
+            status_code=413,
+            detail=f"对象数超过解析上限（{os.getenv('PARSE_MAX_SHAPES', '5000')} 个），已拒绝",
+        )
+    data = pptx_path.read_bytes()
+    storage.ensure_dirs()
+    meta = storage.create_doc(
+        file_name=file_name,
+        content=data,
+        slide_count=int(parsed["slide_count"]),
+        slide_size=parsed["slide_size_emu"],
+    )
+    doc_id = meta["doc_id"]
+    try:
+        if _pptx_has_macro(data):
+            # 宏文档：保留预览/下载，编辑入口由 _assert_editable 拒绝
+            meta["has_macro"] = True
+        if title:
+            meta["title"] = str(title).strip()[:100] or meta.get("title")
+        storage.save_meta(doc_id, meta)
+        storage.save_objects(doc_id, parsed)
+        # Wingdings 乱码防护（同 upload）：失败不阻塞建档
+        try:
+            from services.garble_fix import sanitize_wingdings
+
+            sanitize_wingdings(storage.current_path(doc_id))
+        except Exception as exc:
+            log.warning("wingdings sanitize skipped: %s", exc)
+        _render_with_cache(doc_id, storage.current_path(doc_id), storage.render_dir(doc_id, 0))
+        # v0 的缓存指纹以版本快照为准：sanitize_wingdings 会无条件重存 current.pptx
+        (storage.render_dir(doc_id, 0) / ".contenthash").write_text(
+            _content_hash(storage.versions_dir(doc_id) / "v0.pptx"), encoding="utf-8"
+        )
+        _prewarm_doc_async(doc_id)
+        return _serialize(meta, parsed)
+    except Exception:
+        shutil.rmtree(storage.doc_dir(doc_id), ignore_errors=True)
+        storage.release_lock(doc_id)
+        raise
+
+
+@app.post("/api/docs/create-from-outline")
+def create_document_from_outline(
+    outline: str = Form(...),
+    title: Optional[str] = Form(None),
+    template: Optional[UploadFile] = File(None),
+    template_doc_id: Optional[str] = Form(None),
+    x_doc_password: Optional[str] = Header(default=None, alias="X-Doc-Password"),
+):
+    """v0.7：Markdown 大纲直接生成新文稿（原页面清空，按大纲重建；首页作封面）。
+
+    模板二选一：template（上传 .pptx，校验同 /api/docs/upload）或 template_doc_id
+    （拿该文档的 current.pptx 当母版——源文档一字节不动、不升版本）；都不给用
+    python-pptx 默认模板（16:9）。X-Doc-Password 仅用于读取受密码保护的模板文档。"""
+    from pptx import Presentation as _Presentation
+    from pptx.util import Emu as _Emu
+
+    from services import outline as outline_mod
+
+    if not str(outline or "").strip():
+        raise HTTPException(status_code=400, detail="大纲内容为空，请填写后再生成")
+    template_name = (
+        re.sub(r"[\x00-\x1f]", "", Path(template.filename or "").name).strip()
+        if template is not None
+        else ""
+    )
+    wants_upload = bool(template_name)
+    template_doc_id = str(template_doc_id or "").strip()
+    if wants_upload and template_doc_id:
+        raise HTTPException(status_code=400, detail="template 与 template_doc_id 只能二选一")
+
+    storage.ensure_dirs()
+    tmp_dir = storage.DATA_DIR / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    upload_copy: Optional[Path] = None  # 上传模板的临时副本
+    work_path = tmp_dir / f"outline-{uuid.uuid4().hex}.pptx"  # 生成的文稿
+    try:
+        source: Optional[Path] = None
+        if wants_upload:
+            # 模板校验与 /api/docs/upload 一致
+            suffix = template_name.lower().rsplit(".", 1)[-1] if "." in template_name else ""
+            if suffix in {"ppt", "pptm", "pps", "ppsm"}:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f".{suffix} 是旧版/宏格式：请先在 PowerPoint 中转存为 .pptx 再上传",
+                )
+            if not template_name.lower().endswith(".pptx"):
+                raise HTTPException(status_code=400, detail="只支持 .pptx 文件")
+            data = template.file.read(MAX_UPLOAD_BYTES + 1)
+            if len(data) > MAX_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"文件超过 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB 限制，"
+                        "请压缩图片/媒体后重试"
+                    ),
+                )
+            if len(data) == 0:
+                raise HTTPException(status_code=400, detail="上传的文件是空的，请检查后重新选择")
+            if len(data) < 100:
+                raise HTTPException(status_code=400, detail="文件过小或已损坏：请确认导出的是有效 .pptx")
+            upload_copy = tmp_dir / f"outline-template-{uuid.uuid4().hex}.pptx"
+            upload_copy.write_bytes(data)
+            source = upload_copy
+        elif template_doc_id:
+            template_meta = storage.load_meta(template_doc_id)
+            _assert_doc_open(template_meta, x_doc_password)
+            source = storage.current_path(template_doc_id)
+            if not source.exists():
+                raise FileNotFoundError("document file not found")
+        if source is not None:
+            try:
+                prs = _Presentation(str(source))
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"模板无法解析：{_sanitize_detail(exc)}") from exc
+        else:
+            prs = _Presentation()
+            if (int(prs.slide_width), int(prs.slide_height)) == (9144000, 6858000):
+                prs.slide_width, prs.slide_height = _Emu(WIDE_SLIDE_EMU[0]), _Emu(WIDE_SLIDE_EMU[1])
+        try:
+            built = outline_mod.build_from_outline(prs, outline, cover=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_sanitize_detail(str(exc))) from exc
+        specs = built.get("spec") if isinstance(built, dict) else None
+        cover_title = str((specs[0] if specs else {}).get("title") or "").strip()
+        # 文稿标题：表单 title → 封面标题 → 兜底
+        deck_title = str(title or "").strip()[:100] or cover_title[:100] or DEFAULT_OUTLINE_TITLE
+        prs.core_properties.title = deck_title
+        try:
+            prs.save(str(work_path))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"按大纲生成文稿失败：{_sanitize_detail(exc)}") from exc
+        safe_title = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "-", deck_title).strip() or DEFAULT_OUTLINE_TITLE
+        result = _create_doc_from_pptx(work_path, f"{safe_title[:60]}.pptx", title=deck_title)
+        # 起一条系统备注说明页面来源（同 duplicate），聊天上下文可追溯
+        messages = storage.append_messages(
+            result["doc_id"],
+            [
+                {
+                    "id": uuid.uuid4().hex[:12],
+                    "role": "system",
+                    "content": str(built.get("summary") or f"已按大纲生成 {len(built.get('added') or [])} 页"),
+                    "at": storage.now_iso(),
+                    "kind": "outline",
+                }
+            ],
+        )
+        result["messages"] = messages[-60:]  # 与 _serialize 同一口径
+        result["message_count"] = len(messages)
+        result["outline"] = {
+            "pages": len(built.get("added") or []),
+            "layouts_used": list(built.get("layouts_used") or []),
+            "warnings": list(built.get("warnings") or []),
+        }
+        return result
+    finally:
+        for path in (upload_copy, work_path):
+            if path is not None:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+
+def _doc_title(meta: Dict[str, Any]) -> str:
+    return str(meta.get("title") or Path(str(meta.get("file_name") or "presentation.pptx")).stem)
+
+
+def _slide_notes(prs, objects_payload: Optional[Dict[str, Any]]) -> List[str]:
+    """逐页演讲者备注：优先用解析产出（objects.json 的 notes），缺页再用 python-pptx 现读
+    （notes_text_frame 只是备注正文占位符，天然不含页码占位符）。"""
+    from_parse: Dict[int, str] = {}
+    for entry in (objects_payload or {}).get("notes") or []:
+        if isinstance(entry, dict):
+            try:
+                from_parse[int(entry.get("slide_index"))] = str(entry.get("text") or "")
+            except (TypeError, ValueError):
+                continue
+    notes: List[str] = []
+    for index, slide in enumerate(prs.slides):
+        if index in from_parse:
+            notes.append(from_parse[index])
+            continue
+        text = ""
+        if getattr(slide, "has_notes_slide", False):
+            try:
+                text = str(slide.notes_slide.notes_text_frame.text or "").replace("\x0b", "\n")
+            except Exception:
+                text = ""
+        notes.append(text)
+    return notes
+
+
+def _export_render_pages(doc_id: str, meta: Dict[str, Any], include_hidden: bool) -> List[Dict[str, Any]]:
+    """当前版本可导出的页（页序），每页 {"index", "png", "title", "notes", "hidden"}。
+
+    页图定位与 /export/images.zip 一致：当前版本渲染目录的 slide-*.png；缺失或降级
+    （E21：页图属于上一版）时重新渲染一次。默认剔除隐藏页——页数与文稿对齐才按索引
+    剔除并对齐标题 / 备注（渲染器跳过隐藏页时无法按位对应，标题 / 备注留空、全量导出）。"""
+    from pptx import Presentation as _Presentation
+
+    from services.export_blocks import slide_title
+
+    render_dir = _current_render_dir(doc_id, meta)
+    paths = sorted(render_dir.glob("slide-*.png"))
+    if not paths or _is_degraded(render_dir):
+        render_dir = _regenerate_render(doc_id, meta)
+        paths = sorted(render_dir.glob("slide-*.png"))
+    if not paths:
+        raise FileNotFoundError("暂无可导出的页面图片，请先触发一次渲染")
+    prs = _Presentation(str(storage.current_path(doc_id)))
+    aligned = len(paths) == int(meta.get("slide_count", 0)) and len(prs.slides) == len(paths)
+    hidden = _hidden_slide_indexes(doc_id, meta) if aligned else set()
+    notes = _slide_notes(prs, storage.load_objects(doc_id)) if aligned else []
+    pages: List[Dict[str, Any]] = []
+    for index, path in enumerate(paths):
+        if index in hidden and not include_hidden:
+            continue
+        pages.append(
+            {
+                "index": index,
+                "png": path.read_bytes(),
+                "title": slide_title(prs.slides[index]) if aligned else "",
+                "notes": notes[index] if index < len(notes) else "",
+                "hidden": index in hidden,
+            }
+        )
+    return pages
+
+
+def _query_int(raw: Optional[str], default: int, name: str, low: int, high: int) -> int:
+    """查询串整数参数：缺省 / 空取默认值；非整数或越界一律 400。"""
+    text = str(raw).strip() if raw not in (None, "") else str(default)
+    if not re.fullmatch(r"-?\d+", text) or not low <= int(text) <= high:
+        raise HTTPException(status_code=400, detail=f"{name} 必须是 {low}–{high} 之间的整数")
+    return int(text)
+
+
+_NO_EXPORTABLE_PAGES = "没有可导出的页面：全部页面已隐藏（可加 include_hidden=1 导出隐藏页）"
+
+
+@app.get("/api/docs/{doc_id}/export/html")
+def export_html(
+    doc_id: str,
+    include_hidden: bool = False,
+    x_doc_password: Optional[str] = Header(default=None, alias="X-Doc-Password"),
+):
+    """v0.7：单文件离线 HTML 放映页（页图 base64 内嵌 + 备注，浏览器直接打开）。"""
+    from services import exports as exports_mod
+
+    meta = storage.load_meta(doc_id)
+    _assert_doc_open(meta, x_doc_password)
+    pages = _export_render_pages(doc_id, meta, include_hidden)
+    if not pages:
+        raise HTTPException(status_code=400, detail=_NO_EXPORTABLE_PAGES)
+    document = exports_mod.build_html_slideshow(pages, title=_doc_title(meta))
+    return Response(
+        document,
+        media_type="text/html; charset=utf-8",
+        headers={
+            # 浏览器直接打开（inline）：ASCII 回退名固定，原名走 RFC 5987
+            "Content-Disposition": (
+                'inline; filename="deck.html"; filename*=UTF-8'
+                + "''"
+                + quote(_export_base_name(meta))
+                + ".html"
+            ),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.get("/api/docs/{doc_id}/export/long-image.png")
+def export_long_image(
+    doc_id: str,
+    columns: Optional[str] = None,
+    gap: Optional[str] = None,
+    include_hidden: bool = False,
+    x_doc_password: Optional[str] = Header(default=None, alias="X-Doc-Password"),
+):
+    """v0.7：全部页图拼成一张长图（columns>1 按行优先网格）。"""
+    from services import exports as exports_mod
+
+    meta = storage.load_meta(doc_id)
+    _assert_doc_open(meta, x_doc_password)
+    column_count = _query_int(columns, 1, "columns", 1, 6)
+    gap_px = _query_int(gap, 24, "gap", 0, 200)
+    pages = _export_render_pages(doc_id, meta, include_hidden)
+    if not pages:
+        raise HTTPException(status_code=400, detail=_NO_EXPORTABLE_PAGES)
+    image = exports_mod.build_long_image(
+        [page["png"] for page in pages], gap_px=gap_px, columns=column_count
+    )
+    return Response(
+        image,
+        media_type="image/png",
+        headers={
+            "Content-Disposition": _content_disposition(f"{_export_base_name(meta)}-长图.png"),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.get("/api/docs/{doc_id}/export/markdown")
+def export_markdown(
+    doc_id: str,
+    include_hidden: bool = False,
+    x_doc_password: Optional[str] = Header(default=None, alias="X-Doc-Password"),
+):
+    """v0.7：文稿结构导出为 GFM Markdown（标题 / 段落 / 项目符号 / 表格 / 图片 / 图表 / 备注）。"""
+    from pptx import Presentation as _Presentation
+
+    from services import exports as exports_mod
+    from services.export_blocks import slide_blocks, slide_title
+
+    meta = storage.load_meta(doc_id)
+    _assert_doc_open(meta, x_doc_password)
+    prs = _Presentation(str(storage.current_path(doc_id)))
+    hidden = _hidden_slide_indexes(doc_id, meta)
+    notes = _slide_notes(prs, storage.load_objects(doc_id))
+    slides: List[Dict[str, Any]] = []
+    for index, slide in enumerate(prs.slides):
+        if index in hidden and not include_hidden:
+            continue
+        slides.append(
+            {
+                "index": index,
+                "title": slide_title(slide),
+                "hidden": index in hidden,
+                "notes": notes[index] if index < len(notes) else "",
+                "blocks": slide_blocks(slide),
+            }
+        )
+    if not slides:
+        raise HTTPException(status_code=400, detail=_NO_EXPORTABLE_PAGES)
+    author = str(getattr(prs.core_properties, "author", "") or "").strip() or None
+    document = exports_mod.build_markdown(
+        {"title": _doc_title(meta), "author": author, "slides": slides}
+    )
+    return Response(
+        document,
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": _content_disposition(f"{_export_base_name(meta)}.md"),
+            "Cache-Control": "no-store",
+        },
     )
 
 

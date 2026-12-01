@@ -83,6 +83,37 @@ const dom = {
   closeHistoryBtn: $id("closeHistoryBtn"),
   versionList: $id("versionList"),
   dropOverlay: $id("dropOverlay"),
+  // v0.7
+  outlineNewBtn: $id("outlineNewBtn"),
+  exportBtn: $id("exportBtn"),
+  exportMenu: $id("exportMenu"),
+  rewriteBtn: $id("rewriteBtn"),
+  rewriteDialog: $id("rewriteDialog"),
+  rewriteForm: $id("rewriteForm"),
+  rewriteMode: $id("rewriteMode"),
+  rewriteWholeDeck: $id("rewriteWholeDeck"),
+  rewriteLangField: $id("rewriteLangField"),
+  rewriteTargetLang: $id("rewriteTargetLang"),
+  rewriteTone: $id("rewriteTone"),
+  rewriteMinutesField: $id("rewriteMinutesField"),
+  rewriteMinutes: $id("rewriteMinutes"),
+  rewriteScopeHint: $id("rewriteScopeHint"),
+  rewriteError: $id("rewriteError"),
+  rewriteSubmitBtn: $id("rewriteSubmitBtn"),
+  rewriteCancelBtn: $id("rewriteCancelBtn"),
+  closeRewriteBtn: $id("closeRewriteBtn"),
+  consistencyBtn: $id("consistencyBtn"),
+  outlineDialog: $id("outlineDialog"),
+  outlineForm: $id("outlineForm"),
+  outlineTitle: $id("outlineTitle"),
+  outlineText: $id("outlineText"),
+  outlineUseTemplate: $id("outlineUseTemplate"),
+  outlineTemplateField: $id("outlineTemplateField"),
+  outlineTemplateHint: $id("outlineTemplateHint"),
+  outlineError: $id("outlineError"),
+  outlineSubmitBtn: $id("outlineSubmitBtn"),
+  outlineCancelBtn: $id("outlineCancelBtn"),
+  closeOutlineBtn: $id("closeOutlineBtn"),
 };
 
 const state = {
@@ -278,6 +309,388 @@ function openPresentMode() {
   window.open(`/api/docs/${state.doc.doc_id}/present`, "_blank");
 }
 
+// ---------- v0.7：文案改写 / 一致性检查 / 导出菜单 / 大纲新建 ----------
+
+const REWRITE_MODE_LABELS = { polish: "润色", condense: "精简", expand: "扩写", proofread: "校对", translate: "翻译", notes: "讲稿" };
+
+const EXPORT_ITEMS = [
+  { key: "pdf", label: "PDF", path: "/export/pdf", open: "download" },
+  { key: "images.zip", label: "图片 ZIP", path: "/export/images.zip", open: "download" },
+  { key: "pdf-notes", label: "讲义 PDF", path: "/export/pdf-notes", open: "download" },
+  { key: "outline", label: "大纲", path: "/export/outline", open: "download" },
+  { key: "html", label: "HTML", path: "/export/html", open: "tab", separated: true },
+  { key: "long-image.png", label: "长图", path: "/export/long-image.png", open: "download" },
+  { key: "markdown", label: "Markdown", path: "/export/markdown", open: "download" },
+];
+
+function systemBubbleHtml(html) {
+  return `<div class="chat-msg system"><div class="chat-bubble"><div class="chat-text">${html}</div></div></div>`;
+}
+
+// 把「正在…」占位气泡原位换成结果，一次操作在对话里只留一条
+function replaceChatElement(node, html) {
+  const host = document.createElement("div");
+  host.innerHTML = String(html).trim();
+  const next = host.firstElementChild;
+  if (node && node.isConnected) {
+    if (next) node.replaceWith(next);
+    else node.remove();
+  } else if (next) {
+    appendChatElement(html);
+  }
+  scrollChatBottom();
+}
+
+function setFormError(node, message) {
+  node.textContent = message || "";
+  node.classList.toggle("is-hidden", !message);
+}
+
+// 对象 id 形如 s3_id7 / s0_id4_c1_2：前缀就是 0-based 页码
+function slideFromObjectId(objectId) {
+  const match = String(objectId ?? "").match(/^s(\d+)(?:_|$)/);
+  return match ? Number(match[1]) : null;
+}
+
+function objectRefLabel(objectId) {
+  const id = String(objectId ?? "");
+  if (!id) return "";
+  const slide = slideFromObjectId(id);
+  return slide === null ? `${id}：` : `第 ${slide + 1} 页 · ${id}：`;
+}
+
+/* 文案（✨）：POST /rewrite → 待确认操作 */
+let rewriteInFlight = false;
+
+function updateRewriteForm() {
+  const mode = dom.rewriteMode.value;
+  dom.rewriteLangField.classList.toggle("is-hidden", mode !== "translate");
+  dom.rewriteMinutesField.classList.toggle("is-hidden", mode !== "notes");
+  dom.rewriteScopeHint.textContent = dom.rewriteWholeDeck.checked
+    ? "范围：整份文稿"
+    : `范围：仅第 ${state.slideIndex + 1} 页`;
+}
+
+function openRewriteDialog() {
+  if (!state.doc || state.busy || state.streaming) return;
+  dom.rewriteWholeDeck.checked = state.scope === "deck";
+  setFormError(dom.rewriteError, "");
+  updateRewriteForm();
+  if (!dom.rewriteDialog.open) dom.rewriteDialog.showModal();
+  dom.rewriteMode.focus();
+}
+
+function closeRewriteDialog() {
+  if (dom.rewriteDialog.open) dom.rewriteDialog.close();
+}
+
+// 空值 / None 一律不进请求体（后端把缺省和 null 同义）
+function rewriteRequestBody() {
+  const mode = dom.rewriteMode.value;
+  const wholeDeck = dom.rewriteWholeDeck.checked;
+  const body = { mode, slides: wholeDeck ? null : [state.slideIndex] };
+  const targetLang = dom.rewriteTargetLang.value.trim();
+  if (targetLang) body.target_lang = targetLang;
+  const tone = dom.rewriteTone.value.trim();
+  if (tone) body.tone = tone;
+  const minutes = Number(dom.rewriteMinutes.value);
+  if (mode === "notes" && dom.rewriteMinutes.value !== "" && minutes > 0) body.total_minutes = minutes;
+  return { body, mode, wholeDeck, targetLang };
+}
+
+async function submitRewrite(event) {
+  event.preventDefault();
+  if (!state.doc || state.busy || state.streaming || rewriteInFlight) return;
+  if (!state.doc.ai_configured) {
+    setFormError(dom.rewriteError, "后端还没有配置 AI key，无法改写文案。");
+    return;
+  }
+  const { body, mode, wholeDeck, targetLang } = rewriteRequestBody();
+  if (mode === "translate" && !targetLang) {
+    setFormError(dom.rewriteError, "翻译需要先填写目标语言，例如：英文");
+    dom.rewriteTargetLang.focus();
+    return;
+  }
+  setFormError(dom.rewriteError, "");
+  closeRewriteDialog();
+  const docId = state.doc.doc_id;
+  const modeLabel = REWRITE_MODE_LABELS[mode] || mode;
+  const scopeLabel = wholeDeck ? "整份文稿" : `第 ${state.slideIndex + 1} 页`;
+  switchTab("ai");
+  setStatus(`文案${modeLabel}中（${scopeLabel}）…`);
+  const progress = appendChatElement(systemBubbleHtml(`✨ 正在${modeLabel}${scopeLabel}的文案…`));
+  rewriteInFlight = true;
+  dom.rewriteSubmitBtn.disabled = true;
+  dom.rewriteSubmitBtn.textContent = "AI 正在处理…";
+  try {
+    const data = await api(
+      `/api/docs/${docId}/rewrite`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+      300000
+    );
+    if (state.doc?.doc_id !== docId) return; // 用户中途切到了别的文稿
+    const operations = Array.isArray(data.operations) ? data.operations : [];
+    const label = data.label || modeLabel;
+    if (operations.length) {
+      const count = queueRemoteOperations(operations, data.base_version, "rewrite");
+      // /apply 单批上限 100 条：后端截断时说明还剩多少，避免用户以为只改了这些
+      const remaining = data.truncated ? Number(data.stats?.remaining) || 0 : 0;
+      replaceChatElement(progress, rewriteResultHtml(label, count, data.skipped, remaining));
+      setStatus(`文案（${label}）：建议修改 ${count} 处，待确认`);
+    } else {
+      replaceChatElement(progress, systemBubbleHtml("没有需要修改的文字"));
+      setStatus("文案：没有需要修改的文字");
+    }
+  } catch (error) {
+    if (state.doc?.doc_id === docId) {
+      replaceChatElement(progress, systemBubbleHtml(`⚠️ 文案改写失败：${escapeHtml(error.message)}`));
+    }
+    setStatus("文案改写失败");
+  } finally {
+    rewriteInFlight = false;
+    dom.rewriteSubmitBtn.disabled = false;
+    dom.rewriteSubmitBtn.textContent = "生成修改建议";
+  }
+}
+
+function rewriteResultHtml(label, count, skipped, remaining = 0) {
+  const items = (Array.isArray(skipped) ? skipped : []).filter((item) => item && typeof item === "object");
+  const list = items.length
+    ? `<details class="chat-report-skip"><summary>${items.length} 处未改写，查看原因</summary><ul>${items
+      .map((item) => `<li>${escapeHtml(objectRefLabel(item.id))}${escapeHtml(item.reason || "")}</li>`).join("")}</ul></details>`
+    : "";
+  const more = remaining > 0
+    ? `<div class="chat-report-more">另有 ${remaining} 处建议未返回（单批最多 100 条），应用这一批后可再次生成。</div>`
+    : "";
+  return `<div class="chat-msg system report"><div class="chat-bubble"><div class="chat-text">✨ 文案（${escapeHtml(label)}）：建议修改 ${count} 处，已加入待确认</div>${list}${more}</div></div>`;
+}
+
+/* 一致性（🔍）：GET /consistency → 报告气泡；可修的进待确认 */
+let consistencyInFlight = false;
+let consistencyFixes = null;
+
+async function runConsistencyCheck() {
+  if (!state.doc || state.busy || state.streaming || consistencyInFlight) return;
+  const docId = state.doc.doc_id;
+  consistencyInFlight = true;
+  dom.consistencyBtn.disabled = true;
+  switchTab("ai");
+  setStatus("正在检查全稿一致性…");
+  const progress = appendChatElement(systemBubbleHtml("🔍 正在检查全稿一致性…"));
+  try {
+    const data = await api(`/api/docs/${docId}/consistency`, {}, 120000);
+    if (state.doc?.doc_id !== docId) return;
+    const issues = (Array.isArray(data.issues) ? data.issues : []).filter((issue) => issue && typeof issue === "object");
+    const patches = Array.isArray(data.patches) ? data.patches : [];
+    consistencyFixes = { docId, baseVersion: data.base_version, patches };
+    replaceChatElement(progress, consistencyReportHtml(data.score, issues, patches));
+    const score = Number(data.score);
+    setStatus(
+      `一致性得分 ${Number.isFinite(score) ? Math.round(score) : 0} · ${issues.length ? `${issues.length} 个问题` : "未发现问题"}`
+    );
+  } catch (error) {
+    if (state.doc?.doc_id === docId) {
+      replaceChatElement(progress, systemBubbleHtml(`⚠️ 一致性检查失败：${escapeHtml(error.message)}`));
+    }
+    setStatus("一致性检查失败");
+  } finally {
+    consistencyInFlight = false;
+    dom.consistencyBtn.disabled = false;
+  }
+}
+
+function consistencyReportHtml(score, issues, patches) {
+  const value = Number(score);
+  const rows = issues.map((issue) => {
+    const warn = issue.severity !== "info";
+    const firstObject = (Array.isArray(issue.objects) ? issue.objects : [])[0];
+    const locate = firstObject
+      ? `<button class="link-btn" type="button" data-locate="${escapeHtml(firstObject)}" title="跳到第一个出现的位置">定位</button>`
+      : "";
+    const chips = (Array.isArray(issue.variants) ? issue.variants : [])
+      .filter((variant) => variant && typeof variant === "object")
+      .map((variant) => `<span class="report-chip" title="${escapeHtml(variant.text || "")}">${escapeHtml(variant.text || "")} <b>×${Number(variant.count) || 0}</b></span>`)
+      .join("");
+    const suggestion = issue.suggestion || issue.suggested || "";
+    return `
+      <li class="report-item" data-severity="${warn ? "warn" : "info"}">
+        <div class="report-title">
+          <span class="report-mark ${warn ? "warn" : "info"}" role="img" aria-label="${warn ? "警告" : "提示"}">${warn ? "⚠" : "ℹ"}</span>
+          <span>${escapeHtml(issue.title || issue.kind || "")}</span>
+          ${locate}
+        </div>
+        ${chips ? `<div class="report-chips">${chips}</div>` : ""}
+        ${suggestion ? `<div class="report-suggestion">${escapeHtml(suggestion)}</div>` : ""}
+      </li>`;
+  }).join("");
+  const fixable = patches.length
+    ? `<div class="report-actions"><button class="btn tiny primary" type="button" data-apply-fixes="1">应用自动修复（${patches.length} 处）</button></div>`
+    : "";
+  return `
+    <div class="chat-msg system report"><div class="chat-bubble">
+      <div class="report-head"><strong>🔍 一致性得分 ${Number.isFinite(value) ? Math.round(value) : 0}</strong><span>${issues.length ? `${issues.length} 个问题` : "未发现一致性问题"}</span></div>
+      ${issues.length ? `<ul class="report-list">${rows}</ul>` : ""}
+      ${fixable}
+    </div></div>`;
+}
+
+function handleChatListClick(event) {
+  if (event.target.closest("[data-apply-fixes]")) {
+    applyConsistencyFixes();
+    return;
+  }
+  const locateButton = event.target.closest("[data-locate]");
+  if (locateButton) locateObjectId(locateButton.dataset.locate);
+}
+
+function applyConsistencyFixes() {
+  if (!state.doc || state.busy || state.streaming || !consistencyFixes) return;
+  const { docId, baseVersion, patches } = consistencyFixes;
+  if (docId !== state.doc.doc_id) return;
+  const count = queueRemoteOperations(patches, baseVersion, "consistency");
+  if (count) setStatus(`一致性：${count} 处自动修复已加入待确认`);
+}
+
+function locateObjectId(objectId) {
+  const id = String(objectId || "");
+  if (documentObject(id)) {
+    gotoObject(id, { flash: true });
+    return;
+  }
+  // 对象已不在当前 objects 里：按 id 约定（s<页码>_…）至少跳到那一页
+  const slide = slideFromObjectId(id);
+  if (slide !== null) setSlide(slide);
+}
+
+/* 导出菜单：PDF / 图片 ZIP / 讲义 PDF / 大纲 + HTML / 长图 / Markdown */
+function renderExportMenu() {
+  dom.exportMenu.innerHTML = EXPORT_ITEMS.map((item) => `${item.separated ? '<div class="menu-sep" role="separator"></div>' : ""}
+    <button class="menu-item" type="button" role="menuitem" data-export="${item.key}">${escapeHtml(item.label)}</button>`).join("");
+}
+
+function setExportMenuOpen(open) {
+  dom.exportMenu.classList.toggle("is-hidden", !open);
+  dom.exportBtn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function toggleExportMenu() {
+  if (dom.exportBtn.disabled) return;
+  setExportMenuOpen(dom.exportMenu.classList.contains("is-hidden"));
+}
+
+function runExport(key) {
+  if (!state.doc) return;
+  const item = EXPORT_ITEMS.find((entry) => entry.key === key);
+  if (!item) return;
+  const url = `/api/docs/${state.doc.doc_id}${item.path}`;
+  if (item.open === "tab") {
+    window.open(url, "_blank", "noopener");
+    return;
+  }
+  // 同源 <a download>：文件名交给服务端的 Content-Disposition
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = "";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  toast(`正在导出${item.label}，多页文稿可能需要几秒`);
+}
+
+function closeExportMenuOnOutsidePointer(event) {
+  if (dom.exportMenu.classList.contains("is-hidden")) return;
+  if (dom.exportBtn.contains(event.target) || dom.exportMenu.contains(event.target)) return;
+  setExportMenuOpen(false);
+}
+
+function navigateExportMenu(event) {
+  const items = Array.from(dom.exportMenu.querySelectorAll(".menu-item"));
+  const key = event.key;
+  if (key === "Escape" || key === "Tab") {
+    event.preventDefault();
+    setExportMenuOpen(false);
+    if (key === "Escape") dom.exportBtn.focus();
+    return;
+  }
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(key)) return;
+  const index = items.indexOf(document.activeElement);
+  let target = items[0] || null; // 焦点还在按钮上：任意方向键都进到第一项
+  if (index >= 0) {
+    if (key === "ArrowDown") target = items[(index + 1) % items.length];
+    else if (key === "ArrowUp") target = items[(index - 1 + items.length) % items.length];
+    else if (key === "End") target = items[items.length - 1];
+  }
+  if (!target) return;
+  // 方向键只在菜单里移动焦点，不再触发画布翻页
+  event.preventDefault();
+  event.stopPropagation();
+  target.focus();
+}
+
+/* 大纲新建（📝）：POST /api/docs/create-from-outline → 打开新文稿 */
+let outlineSubmitting = false;
+
+function openOutlineDialog() {
+  if (state.busy || state.streaming) return;
+  const template = state.doc ? (state.doc.title || state.doc.file_name) : "";
+  const canTemplate = Boolean(state.doc);
+  dom.outlineUseTemplate.disabled = !canTemplate;
+  dom.outlineUseTemplate.checked = false;
+  // 禁用态的 input 在部分浏览器不弹 title，提示同时挂在 label 上
+  const hint = canTemplate
+    ? `沿用「${template}」的母版、版式与配色`
+    : "先打开一份文稿，才能沿用它的母版、版式与配色";
+  dom.outlineUseTemplate.title = hint;
+  dom.outlineTemplateField.title = hint;
+  dom.outlineTemplateField.classList.toggle("is-disabled", !canTemplate);
+  dom.outlineTemplateHint.textContent = canTemplate ? `当前文稿：${template}` : "未打开文稿：将使用默认模板";
+  setFormError(dom.outlineError, "");
+  if (!dom.outlineDialog.open) dom.outlineDialog.showModal();
+  dom.outlineTitle.focus();
+}
+
+function closeOutlineDialog() {
+  if (outlineSubmitting) return; // 生成中不让 Esc / 点遮罩关掉，否则报错无处可显示
+  if (dom.outlineDialog.open) dom.outlineDialog.close();
+}
+
+async function submitOutline(event) {
+  event.preventDefault();
+  if (state.busy || state.streaming || outlineSubmitting) return;
+  if (!dom.outlineText.value.trim()) {
+    setFormError(dom.outlineError, "请先粘贴或输入 Markdown 大纲");
+    dom.outlineText.focus();
+    return;
+  }
+  const useTemplate = dom.outlineUseTemplate.checked && Boolean(state.doc);
+  const form = new FormData();
+  form.append("outline", dom.outlineText.value);
+  const title = dom.outlineTitle.value.trim();
+  if (title) form.append("title", title);
+  if (useTemplate) form.append("template_doc_id", state.doc.doc_id);
+  setFormError(dom.outlineError, "");
+  outlineSubmitting = true;
+  setBusy(true, "正在生成初稿", "按大纲建页，LibreOffice 正在渲染每一页预览…");
+  dom.outlineSubmitBtn.disabled = true;
+  dom.outlineSubmitBtn.textContent = "正在生成…";
+  try {
+    const data = await api("/api/docs/create-from-outline", { method: "POST", body: form }, 360000);
+    dom.outlineDialog.close();
+    const docId = data.doc_id;
+    await openDocument(docId);
+    if (docId && state.doc?.doc_id === docId) {
+      toast(Number.isInteger(data.slide_count) ? `已生成 ${data.slide_count} 页初稿` : "已生成初稿", "success");
+    }
+  } catch (error) {
+    setFormError(dom.outlineError, error.message || "生成失败，请重试");
+  } finally {
+    outlineSubmitting = false;
+    setBusy(false);
+    dom.outlineSubmitBtn.disabled = false;
+    dom.outlineSubmitBtn.textContent = "生成初稿";
+  }
+}
+
 function setBusy(show, title = "处理中", text = "请稍候…") {
   state.busy = show;
   if (show) {
@@ -334,6 +747,7 @@ function showLanding() {
   dom.downloadBtn.classList.add("is-hidden");
   dom.historyBtn.disabled = true;
   dom.downloadBtn.disabled = true;
+  dom.exportBtn.disabled = true;
 }
 
 function showWorkspace() {
@@ -346,6 +760,7 @@ function showWorkspace() {
   dom.downloadBtn.classList.remove("is-hidden");
   dom.historyBtn.disabled = false;
   dom.downloadBtn.disabled = false;
+  dom.exportBtn.disabled = false;
   dom.shareBtn.classList.remove("is-hidden");
   dom.shareBtn.disabled = false;
 }
@@ -535,6 +950,8 @@ function goHome() {
   state.patchesStale = false;
   state.lastTrace = [];
   if (dom.sessionDialog.open) dom.sessionDialog.close();
+  closeRewriteDialog();
+  closeOutlineDialog();
   history.replaceState(null, "", location.pathname + location.search);
   dom.slideImage.removeAttribute("src");
   dom.slideImage.dataset.url = "";
@@ -717,9 +1134,11 @@ function renderOverlay() {
       : (obj.text || "");
     const tag = document.createElement("span");
     tag.className = "hit-tag";
-    tag.textContent = obj.font_size_pt
-      ? `${Math.round(obj.font_size_pt)}pt`
-      : `≈${Math.round(estimatedFontSize(obj))}pt`;
+    tag.textContent = obj.kind === "shape"
+      ? (obj.prst || "形状")
+      : (obj.font_size_pt
+        ? `${Math.round(obj.font_size_pt)}pt`
+        : `≈${Math.round(estimatedFontSize(obj))}pt`);
     box.append(tag);
     if (obj.resizable !== false) {
       const handle = document.createElement("span");
@@ -1345,6 +1764,382 @@ function styleSummary(style) {
   return parts.join(" · ");
 }
 
+/* ---------- v0.7 operation cards：新操作 → 中文标题 + 一行人话 ----------
+   纯函数，只读操作对象的字段（payload 优先，与后端 apply 的 {**patch, **payload} 一致），
+   缺字段返回空串，由调用方回退到 op.description，绝不抛错。 */
+
+const OP_CARD_TITLES = {
+  set_shape_style: "形状样式",
+  paragraph_format: "段落格式",
+  set_text_fit: "文本适配",
+  add_shape: "新增形状",
+  add_line: "新增线条",
+  group_objects: "组合",
+  ungroup: "取消组合",
+  edit_picture: "图片编辑",
+  table_style: "表格样式",
+  chart_from_table: "表格转图表",
+  add_outline_slides: "大纲生成页面",
+  set_sections: "分节",
+  edit_notes: "讲稿",
+};
+
+function opSlideIndex(patch) {
+  const raw = patch.slide_index;
+  if (raw === null || raw === undefined || raw === "") return null;
+  const index = Number(raw);
+  return Number.isInteger(index) && index >= 0 ? index : null;
+}
+
+function opField(op, key) {
+  const payload = opPayload(op);
+  const value = payload[key] !== undefined ? payload[key] : op ? op[key] : undefined;
+  return value === undefined || value === null ? undefined : value;
+}
+
+function opPayload(op) {
+  return op && typeof op.payload === "object" && op.payload !== null ? op.payload : {};
+}
+
+function opNum(value, digits = 2) {
+  if (value === undefined || value === null || value === "" || typeof value === "boolean") return "";
+  const num = Number(value);
+  return Number.isFinite(num) ? String(Number(num.toFixed(digits))) : "";
+}
+
+function opHexColor(value) {
+  if (value === undefined || value === null || typeof value === "object") return "";
+  let text = String(value).trim().replace(/^#/, "");
+  if (/^[0-9a-fA-F]{3}$/.test(text)) text = text.split("").map((char) => char + char).join("");
+  return /^[0-9a-fA-F]{6}$/.test(text) ? `#${text.toUpperCase()}` : "";
+}
+
+// 后端用占比（0.15），人看百分比（15）；已经写成 15 的不再乘 100
+function opPercent(value) {
+  if (value === undefined || value === null || value === "" || typeof value === "boolean") return "";
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return "";
+  return String(Math.round(num <= 1 ? num * 100 : num));
+}
+
+// true / "on" / 1 → 开；false / "off" / 0 / "none" → 关（word_wrap 的 "square" 即开）
+function opOnOff(value) {
+  if (value === undefined || value === null || value === "") return "";
+  if (typeof value === "string") {
+    const lower = value.trim().toLowerCase();
+    if (["on", "true", "1", "yes", "square", "开"].includes(lower)) return "开";
+    if (["off", "false", "0", "no", "none", "关"].includes(lower)) return "关";
+    return "";
+  }
+  return value ? "开" : "关";
+}
+
+const NO_FILL_WORDS = ["none", "no_fill", "nofill", "transparent"];
+
+function opFillLabel(fill) {
+  if (fill === undefined || fill === null || fill === "") return "";
+  if (typeof fill === "string") {
+    const text = fill.trim();
+    const lower = text.toLowerCase();
+    if (NO_FILL_WORDS.includes(lower)) return "无填充";
+    return opHexColor(text) ? `填充 ${opHexColor(text)}` : (text ? `主题色 ${text}` : "");
+  }
+  if (typeof fill !== "object") return "";
+  if (fill.none === true) return "无填充";
+  const type = String(fill.type || "").trim().toLowerCase();
+  if (NO_FILL_WORDS.includes(type)) return "无填充";
+  if (type.startsWith("grad")) {
+    const stops = Array.isArray(fill.stops) ? fill.stops : [];
+    return stops.length > 1 ? `渐变 ${stops.length} 色` : "渐变";
+  }
+  if (type === "scheme") return `主题色 ${fill.value || fill.scheme || fill.color || ""}`.trim();
+  const color = opHexColor(fill.color || fill.value || fill.hex || fill.rgb);
+  if (!color) return "";
+  const alpha = Number(fill.alpha);
+  return Number.isFinite(alpha) && alpha > 0 && alpha < 1 ? `填充 ${color} ${opPercent(alpha)}%` : `填充 ${color}`;
+}
+
+function opLineWidthPt(line) {
+  if (opNum(line.width_pt, 1)) return opNum(line.width_pt, 1);
+  return opNum(line.width_emu === undefined ? undefined : Number(line.width_emu) / 12700, 1);
+}
+
+function opLineLabel(line) {
+  if (line === undefined || line === null || line === "") return "";
+  if (line === false) return "无描边";
+  if (typeof line === "string") {
+    const lower = line.trim().toLowerCase();
+    if (["none", "no_line", "transparent"].includes(lower)) return "无描边";
+    return opHexColor(line) ? `描边 ${opHexColor(line)}` : "";
+  }
+  if (typeof line !== "object") return "";
+  if (line.none === true) return "无描边";
+  if (["none", "no_line", "transparent"].includes(String(line.type || "").trim().toLowerCase())) return "无描边";
+  const color = opHexColor(line.color || line.value);
+  const width = opLineWidthPt(line);
+  if (!color && !width) return "";
+  return ["描边", color, width ? `${width}pt` : ""].filter(Boolean).join(" ");
+}
+
+function opShadowLabel(shadow) {
+  if (shadow === undefined || shadow === null || shadow === "") return "";
+  let on;
+  if (typeof shadow === "boolean") {
+    on = shadow;
+  } else if (typeof shadow === "string") {
+    const lower = shadow.trim().toLowerCase();
+    if (["on", "true", "1"].includes(lower)) on = true;
+    else if (["off", "false", "0", "none"].includes(lower)) on = false;
+  } else if (typeof shadow === "object") {
+    if (shadow.on !== undefined) on = Boolean(shadow.on);
+    else if (shadow.enabled !== undefined) on = Boolean(shadow.enabled);
+    else if (shadow.type !== undefined) on = !["none", "off"].includes(String(shadow.type).toLowerCase());
+  }
+  return on === undefined ? "" : `阴影 ${on ? "开" : "关"}`;
+}
+
+function shapeStyleDetail(op) {
+  const parts = [];
+  const fill = opFillLabel(opField(op, "fill"));
+  if (fill) parts.push(fill);
+  const line = opLineLabel(opField(op, "line"));
+  if (line) parts.push(line);
+  const shadow = opShadowLabel(opField(op, "shadow"));
+  if (shadow) parts.push(shadow);
+  const radius = opPercent(opField(op, "corner_radius"));
+  if (radius) parts.push(`圆角 ${radius}%`);
+  const rotation = opNum(opField(op, "rotation"), 1);
+  if (rotation) parts.push(`旋转 ${rotation}°`);
+  if (opOnOff(opField(op, "flip_h")) === "开") parts.push("水平翻转");
+  if (opOnOff(opField(op, "flip_v")) === "开") parts.push("垂直翻转");
+  return parts.join("、");
+}
+
+function paragraphFormatDetail(op) {
+  const parts = [];
+  const spacing = opNum(opField(op, "line_spacing"));
+  if (spacing) parts.push(`行距 ${spacing}`);
+  const spacingPt = opNum(opField(op, "line_spacing_pt"), 1);
+  if (spacingPt) parts.push(`固定行距 ${spacingPt}pt`);
+  const before = opNum(opField(op, "space_before_pt"), 1);
+  if (before) parts.push(`段前 ${before}pt`);
+  const after = opNum(opField(op, "space_after_pt"), 1);
+  if (after) parts.push(`段后 ${after}pt`);
+  const bullet = opOnOff(opField(op, "bullet"));
+  if (bullet) parts.push(`项目符号 ${bullet}`);
+  const level = opNum(opField(op, "indent_level"), 0);
+  if (level) parts.push(`缩进级别 ${level}`);
+  const paragraphs = opField(op, "paragraphs");
+  const numbers = (Array.isArray(paragraphs) ? paragraphs : [])
+    .map((index) => Number(index) + 1)
+    .filter((number) => Number.isInteger(number) && number >= 1);
+  if (numbers.length) parts.push(`第 ${numbers.join("、")} 段`);
+  else if (parts.length || paragraphs !== undefined) parts.push("全部段落");
+  return parts.join("、");
+}
+
+const AUTOFIT_LABELS = {
+  shrink: "自动缩字", normautofit: "自动缩字",
+  resize: "随文字调整形状", spautofit: "随文字调整形状",
+  none: "不自动调整", noautofit: "不自动调整",
+};
+const ANCHOR_LABELS = {
+  top: "顶端对齐", t: "顶端对齐",
+  middle: "垂直居中", center: "垂直居中", ctr: "垂直居中",
+  bottom: "底端对齐", b: "底端对齐",
+};
+
+function textFitDetail(op) {
+  const parts = [];
+  const autofit = opField(op, "autofit");
+  if (autofit !== undefined && autofit !== "") {
+    const label = AUTOFIT_LABELS[String(autofit).trim().toLowerCase()];
+    if (label) parts.push(label);
+  }
+  const wrap = opOnOff(opField(op, "word_wrap"));
+  if (wrap) parts.push(`自动换行 ${wrap}`);
+  const anchor = opField(op, "anchor");
+  if (anchor) {
+    const label = ANCHOR_LABELS[String(anchor).trim().toLowerCase()];
+    if (label) parts.push(label);
+  }
+  const margins = opField(op, "margins_pt");
+  if (margins && typeof margins === "object") {
+    const items = [["top", "上"], ["bottom", "下"], ["left", "左"], ["right", "右"]]
+      .map(([key, label]) => (opNum(margins[key]) ? `${label}${opNum(margins[key])}` : ""))
+      .filter(Boolean);
+    if (items.length) parts.push(`边距 ${items.join(" ")} pt`);
+  }
+  return parts.join("、");
+}
+
+function emuToCm1(value) {
+  return (Number(value || 0) / 360000).toFixed(1);
+}
+
+const SHAPE_KIND_LABELS = {
+  rect: "矩形", rectangle: "矩形", round_rect: "圆角矩形", rounded_rectangle: "圆角矩形",
+  ellipse: "椭圆", oval: "椭圆", circle: "圆形", triangle: "三角形",
+  right_arrow: "右箭头", left_arrow: "左箭头", up_arrow: "上箭头", down_arrow: "下箭头", arrow: "箭头",
+  pentagon: "五边形", hexagon: "六边形", chevron: "V 形箭头", star: "星形", callout: "标注框", line: "线条",
+};
+
+function opClip(text, limit) {
+  const value = String(text ?? "");
+  return value.length > limit ? `${value.slice(0, limit)}…` : value;
+}
+
+function addShapeDetail(op) {
+  const kind = String(opField(op, "kind") || "").trim();
+  const kindLabel = SHAPE_KIND_LABELS[kind.toLowerCase()] || kind;
+  const bbox = opField(op, "bbox_emu");
+  const place = bbox && typeof bbox === "object"
+    ? `x ${emuToCm1(bbox.x)} · y ${emuToCm1(bbox.y)} · 宽 ${emuToCm1(bbox.w)} × 高 ${emuToCm1(bbox.h)} cm`
+    : "";
+  const text = opClip(opField(op, "text"), 30);
+  return [kindLabel && `${kindLabel}（${place}）`, text ? `文字：${text}` : ""].filter(Boolean).join("，");
+}
+
+function addLineDetail(op) {
+  const hasEndpoints = ["x1_emu", "y1_emu", "x2_emu", "y2_emu"].some((key) => opField(op, key) !== undefined);
+  let points = "";
+  if (hasEndpoints) {
+    const x1 = emuToCm1(opField(op, "x1_emu"));
+    const y1 = emuToCm1(opField(op, "y1_emu"));
+    const x2 = emuToCm1(opField(op, "x2_emu"));
+    const y2 = emuToCm1(opField(op, "y2_emu"));
+    points = `从 (${x1},${y1}) 到 (${x2},${y2}) cm`;
+  } else {
+    const bbox = opField(op, "bbox_emu");
+    if (bbox && typeof bbox === "object") {
+      points = `从 (${emuToCm1(bbox.x)},${emuToCm1(bbox.y)}) 到 (${emuToCm1(Number(bbox.x || 0) + Number(bbox.w || 0))},${emuToCm1(Number(bbox.y || 0) + Number(bbox.h || 0))}) cm`;
+    }
+  }
+  const width = opNum(opField(op, "width_pt"), 1);
+  return [points, width ? `线宽 ${width}pt` : ""].filter(Boolean).join("，");
+}
+
+function groupDetail(op) {
+  const ids = opField(op, "shape_ids") || opField(op, "ids") || opField(op, "members");
+  const count = Array.isArray(ids) ? ids.length : 0;
+  return count ? `组合 ${count} 个对象` : "";
+}
+
+function pictureDetail(op) {
+  const parts = [];
+  const crop = opField(op, "crop");
+  if (crop && typeof crop === "object") {
+    const sides = [["left", "左"], ["right", "右"], ["top", "上"], ["bottom", "下"]]
+      .map(([key, label]) => (opPercent(crop[key]) ? `${label}${opPercent(crop[key])}%` : ""))
+      .filter(Boolean);
+    if (sides.length) parts.push(`裁剪 ${sides.join(" ")}`);
+  }
+  const rounded = opPercent(opField(op, "rounded"));
+  if (rounded) parts.push(`圆角 ${rounded}%`);
+  const border = opLineLabel(opField(op, "border"));
+  if (border) parts.push(border.replace(/^描边/, "边框"));
+  if (opOnOff(opField(op, "reset")) === "开") parts.push("还原裁剪与边框");
+  return parts.join("、");
+}
+
+const TABLE_PRESET_LABELS = {
+  header_band: "表头+隔行底纹", header_only: "仅表头", plain_grid: "简洁网格",
+  zebra: "斑马纹", minimal: "极简", dark_header: "深色表头",
+};
+const TABLE_OVERRIDE_LABELS = {
+  header_fill: "表头填充", header_text_color: "表头文字颜色", body_fill: "表体填充", band_fill: "斑马纹填充",
+  band: "斑马纹", bold_header: "表头加粗", border: "边框", first_row: "首行强调", first_col: "首列强调",
+  header_bottom_border: "表头下边线",
+};
+
+function tableStyleDetail(op) {
+  const parts = [];
+  const preset = opField(op, "preset");
+  if (preset !== undefined && preset !== "") {
+    parts.push(TABLE_PRESET_LABELS[String(preset)] || String(preset));
+  }
+  const payload = opPayload(op);
+  Object.keys(TABLE_OVERRIDE_LABELS).forEach((key) => {
+    if (payload[key] !== undefined && payload[key] !== null) parts.push(TABLE_OVERRIDE_LABELS[key]);
+  });
+  return parts.join(" · ");
+}
+
+const CHART_TYPE_LABELS = {
+  column: "柱形图", bar: "柱形图", bar_v: "柱形图", bar_chart: "柱形图",
+  bar_h: "条形图", bar_horizontal: "条形图",
+  line: "折线图", line_chart: "折线图", pie: "饼图", pie_chart: "饼图",
+  area: "面积图", area_chart: "面积图", doughnut: "环形图", donut: "环形图",
+};
+const CHART_POSITION_LABELS = { right: "右侧", below: "下方", replace: "替换表格" };
+
+function chartFromTableDetail(op) {
+  const type = opField(op, "chart_type");
+  const position = opField(op, "position");
+  const typeLabel = type !== undefined && type !== ""
+    ? (CHART_TYPE_LABELS[String(type).trim().toLowerCase()] || String(type))
+    : "";
+  const positionLabel = position !== undefined && position !== ""
+    ? (CHART_POSITION_LABELS[String(position).trim().toLowerCase()] || String(position))
+    : "";
+  return [typeLabel, positionLabel && `位置 ${positionLabel}`].filter(Boolean).join(" · ");
+}
+
+// 一个 # / ## 标题一页；### 及更深是页内层级，代码围栏里的 # 不算
+function countOutlinePages(outline) {
+  let fenced = false;
+  let count = 0;
+  String(outline ?? "").split(/\r?\n/).forEach((line) => {
+    if (/^[ \t]*(```|~~~)/.test(line)) {
+      fenced = !fenced;
+      return;
+    }
+    if (!fenced && /^[ \t]*#{1,2}(?!#)[ \t]*\S/.test(line)) count += 1;
+  });
+  return count;
+}
+
+function outlineSlidesDetail(op) {
+  const count = countOutlinePages(opField(op, "outline"));
+  const afterSlide = opField(op, "after_slide");
+  if (!count && afterSlide === undefined) return "";
+  const parts = [];
+  if (count) parts.push(`新增 ${count} 页`);
+  parts.push(afterSlide !== undefined && Number.isInteger(Number(afterSlide))
+    ? `插在第 ${Number(afterSlide) + 1} 页后`
+    : "追加到末尾");
+  return parts.join(" · ");
+}
+
+function sectionsDetail(op) {
+  const sections = opField(op, "sections");
+  if (!Array.isArray(sections)) return "";
+  return sections
+    .filter((section) => section && typeof section === "object")
+    .map((section) => {
+      const name = section.name || section.title || "";
+      const pages = Array.isArray(section.pages) ? section.pages.join(",") : section.pages;
+      return `${name}：${pages === undefined || pages === null ? "" : pages}`;
+    })
+    .join("；");
+}
+
+function notesDetail(op) {
+  const text = opField(op, "text") ?? opField(op, "after");
+  return text === undefined ? "" : String(text);
+}
+
+// 有标题的新操作：标题进卡片头，正文是一行人话；拼不出来就回退到 op.description
+function operationCardBody(patch, detail) {
+  const text = detail || String(patch.description || "");
+  return text ? `<div class="patch-text after">${escapeHtml(text)}</div>` : "";
+}
+
+function operationCardTitle(patch, action) {
+  if (action === "replace_image" && opOnOff(opField(patch, "all_occurrences")) === "开") return "全稿替换图片";
+  return OP_CARD_TITLES[action] || "";
+}
+
 function renderPatchList() {
   dom.patchCount.textContent = String(state.patches.length);
   if (!state.patches.length) {
@@ -1362,6 +2157,11 @@ function renderPatchList() {
       if (ignored) classes.push("is-ignored");
       if (state.patchesStale) classes.push("is-stale");
       const action = String(patch.action || "edit");
+      const slideIndex = opSlideIndex(patch);
+      // 全稿级操作（分节 / 大纲生成页面…）没有页码：不渲染「第NaN页」，也没有可定位的目标
+      const locatable = slideIndex !== null || Boolean(patch.shape_id) || Boolean(opField(patch, "table_shape_id"));
+      const slideLabel = slideIndex === null ? "全稿" : `第${slideIndex + 1}页`;
+      const cardTitle = operationCardTitle(patch, action);
       let body = "";
       if (action === "style") {
         body = `<div class="patch-text after">样式：${escapeHtml(styleSummary(patch.style) || "未指定")}</div>
@@ -1393,6 +2193,34 @@ function renderPatchList() {
           <div class="patch-text before">该页全部内容将随页面移除</div>`;
       } else if (action === "move_slide") {
         body = `<div class="patch-text after">第 ${Number(patch.slide) + 1} 页 → 移动到第 ${Number(patch.to) + 1} 页的位置</div>`;
+      } else if (action === "set_shape_style") {
+        body = operationCardBody(patch, shapeStyleDetail(patch));
+      } else if (action === "paragraph_format") {
+        body = operationCardBody(patch, paragraphFormatDetail(patch));
+      } else if (action === "set_text_fit") {
+        body = operationCardBody(patch, textFitDetail(patch));
+      } else if (action === "add_shape") {
+        body = operationCardBody(patch, addShapeDetail(patch));
+      } else if (action === "add_line") {
+        body = operationCardBody(patch, addLineDetail(patch));
+      } else if (action === "group_objects") {
+        body = operationCardBody(patch, groupDetail(patch));
+      } else if (action === "ungroup") {
+        body = operationCardBody(patch, "");
+      } else if (action === "edit_picture") {
+        body = operationCardBody(patch, pictureDetail(patch));
+      } else if (action === "table_style") {
+        body = operationCardBody(patch, tableStyleDetail(patch));
+      } else if (action === "chart_from_table") {
+        body = operationCardBody(patch, chartFromTableDetail(patch));
+      } else if (action === "add_outline_slides") {
+        body = operationCardBody(patch, outlineSlidesDetail(patch));
+      } else if (action === "set_sections") {
+        body = operationCardBody(patch, sectionsDetail(patch));
+      } else if (action === "edit_notes") {
+        body = operationCardBody(patch, notesDetail(patch));
+      } else if (action === "replace_image" && cardTitle) {
+        body = operationCardBody(patch, "所有相同图片一并替换");
       } else {
         const diff = diffPair(patch.before, patch.after);
         const afterHtml = action === "delete_textbox" ? "（将删除此文本框）" : diff.after;
@@ -1402,13 +2230,15 @@ function renderPatchList() {
       return `
         <article class="${classes.join(" ")}" data-id="${escapeHtml(patch.id)}">
           <div class="patch-top">
-            <button class="patch-loc" type="button" data-action="locate" title="定位到对象">第${Number(patch.slide_index) + 1}页</button>
-            <div class="patch-desc" title="${escapeHtml(patch.description || "")}">${escapeHtml(patch.description || "AI 操作")}</div>
+            ${locatable
+              ? `<button class="patch-loc" type="button" data-action="locate" title="定位到对象">${slideLabel}</button>`
+              : `<span class="patch-loc">${slideLabel}</span>`}
+            <div class="patch-desc" title="${escapeHtml(patch.description || "")}">${escapeHtml(cardTitle || patch.description || "AI 操作")}</div>
             <span class="patch-state">${patchStateLabel(patch)}</span>
           </div>
           ${body}
           <div class="patch-actions">
-            <button class="btn tiny ghost" type="button" data-action="locate">定位</button>
+            ${locatable ? '<button class="btn tiny ghost" type="button" data-action="locate">定位</button>' : ""}
             <button class="btn tiny ghost" type="button" data-action="ignore">${ignored ? "恢复" : "忽略"}</button>
             <button class="btn tiny ${accepted ? "ghost" : "primary"}" type="button" data-action="accept">${accepted ? "取消接受" : "接受"}</button>
           </div>
@@ -1715,6 +2545,26 @@ function showPendingOperations(operations, baseVersion, messageId) {
   }
 }
 
+// v0.7：/rewrite 与 /consistency 返回的操作对象走和聊天返回的操作同一条路——默认接受、
+// 进待确认列表、审阅后 /apply。两点和聊天操作不同：
+// - 服务端这两个端点不带 id，而卡片的接受/忽略靠 id 找回条目，缺了就在这里补一个；
+// - 记下 origin，/apply 的 label 不能以「AI 改稿」开头——那个前缀会让后端去标记
+//   聊天里最新的未应用 AI 消息，把这些操作当成它的。
+function queueRemoteOperations(operations, baseVersion, origin) {
+  const stamp = Date.now().toString(36);
+  const ops = (Array.isArray(operations) ? operations : [])
+    .filter((op) => op && typeof op === "object" && op.action)
+    .map((op, index) => ({
+      ...op,
+      id: op.id === undefined || op.id === null || op.id === "" ? `${origin}-${stamp}-${index}` : String(op.id),
+      origin,
+    }));
+  if (!ops.length) return 0;
+  showPendingOperations(ops, baseVersion, null);
+  switchTab("ai");
+  return ops.length;
+}
+
 async function finalizeChat(done, slideIndex, docId) {
   const targetDocId = docId || state.doc?.doc_id;
   if (!targetDocId) return;
@@ -1970,8 +2820,15 @@ function previewPatch(patch) {
     setSlide(Number(patch.slide_index) || 0);
     return;
   }
-  if (!patch.shape_id) return;
-  gotoObject(patch.shape_id, { flash: true });
+  const shapeId = patch.shape_id || opField(patch, "table_shape_id");
+  if (shapeId) {
+    gotoObject(shapeId, { flash: true });
+    return;
+  }
+  // v0.7：新增形状 / 组合 / 讲稿等没有 shape_id 的页面级操作 → 跳到所在页；
+  // 全稿级操作（分节、大纲生成页面）没有 slide_index，不跳
+  const slideIndex = opSlideIndex(patch);
+  if (slideIndex !== null) setSlide(slideIndex);
 }
 
 function clearPatches() {
@@ -2001,13 +2858,22 @@ async function applyAcceptedPatches() {
     toast("这组建议已过期，请重新生成", "error");
     return;
   }
+  // origin 只在前端用（见 queueRemoteOperations），不回传给 /apply
   const patches = accepted.map((patch) => {
-    const { uiState, message_id, ...operation } = patch;
+    const { uiState, message_id, origin, ...operation } = patch;
     return operation;
   });
   const messageId = state.patches.find((patch) => patch.message_id)?.message_id || null;
-  const doc = await runApply(patches, `AI 改稿 · ${patches.length} 项`, {
-    successMessage: `${patches.length} 项 AI 操作已写入原 PPTX`,
+  // label 不能一概以「AI 改稿」开头：后端按这个前缀去标记聊天里的 AI 消息
+  const source = accepted.find((patch) => patch.origin)?.origin;
+  const labels = { consistency: "一致性修复", rewrite: "文案改写" };
+  const prefix = labels[source] || "AI 改稿";
+  const success = {
+    consistency: `${patches.length} 处一致性修复已写入原 PPTX`,
+    rewrite: `${patches.length} 处文案修改已写入原 PPTX`,
+  };
+  const doc = await runApply(patches, `${prefix} · ${patches.length} 项`, {
+    successMessage: success[source] || `${patches.length} 项 AI 操作已写入原 PPTX`,
     assistantMessageId: messageId,
   });
   const target = Number(accepted[0]?.slide_index);
@@ -2288,6 +3154,52 @@ function bindEvents() {
   dom.addTextBtn.addEventListener("click", startDraftTextbox);
   if (dom.visionBtn) dom.visionBtn.addEventListener("click", () => void runVisionCheck());
   if (dom.presentBtn) dom.presentBtn.addEventListener("click", openPresentMode);
+  if (dom.rewriteBtn) dom.rewriteBtn.addEventListener("click", openRewriteDialog);
+  if (dom.consistencyBtn) dom.consistencyBtn.addEventListener("click", () => void runConsistencyCheck());
+
+  // v0.7 对话框：<dialog> 原生支持 Esc 关闭；点遮罩（target 就是 dialog 本身）也关
+  dom.closeRewriteBtn.addEventListener("click", closeRewriteDialog);
+  dom.rewriteCancelBtn.addEventListener("click", closeRewriteDialog);
+  dom.rewriteDialog.addEventListener("click", (event) => {
+    if (event.target === dom.rewriteDialog) closeRewriteDialog();
+  });
+  dom.rewriteForm.addEventListener("submit", (event) => void submitRewrite(event));
+  dom.rewriteMode.addEventListener("change", updateRewriteForm);
+  dom.rewriteWholeDeck.addEventListener("change", updateRewriteForm);
+
+  // 一致性报告气泡里的「定位」「应用自动修复」（事件委托，气泡是动态插入的）
+  dom.chatList.addEventListener("click", handleChatListClick);
+
+  renderExportMenu();
+  dom.exportBtn.addEventListener("click", toggleExportMenu);
+  dom.exportBtn.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    if (dom.exportBtn.disabled) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setExportMenuOpen(true);
+    const items = dom.exportMenu.querySelectorAll(".menu-item");
+    (event.key === "ArrowUp" ? items[items.length - 1] : items[0])?.focus();
+  });
+  dom.exportMenu.addEventListener("click", (event) => {
+    const item = event.target.closest("[data-export]");
+    if (!item) return;
+    setExportMenuOpen(false);
+    runExport(item.dataset.export);
+  });
+  dom.exportMenu.addEventListener("keydown", navigateExportMenu);
+  document.addEventListener("pointerdown", closeExportMenuOnOutsidePointer);
+
+  dom.outlineNewBtn.addEventListener("click", openOutlineDialog);
+  dom.closeOutlineBtn.addEventListener("click", closeOutlineDialog);
+  dom.outlineCancelBtn.addEventListener("click", closeOutlineDialog);
+  dom.outlineDialog.addEventListener("click", (event) => {
+    if (event.target === dom.outlineDialog) closeOutlineDialog();
+  });
+  dom.outlineDialog.addEventListener("cancel", (event) => {
+    if (outlineSubmitting) event.preventDefault();
+  });
+  dom.outlineForm.addEventListener("submit", (event) => void submitOutline(event));
 
   dom.tabAi.addEventListener("click", () => switchTab("ai"));
   dom.tabText.addEventListener("click", () => switchTab("text"));
