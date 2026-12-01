@@ -62,7 +62,7 @@ RENDER_SCALE=2
 - **待确认操作可恢复**：审阅模式下刷新页面，最近一组未应用操作恢复为待确认卡片。
 - **冲突保护**：请求带 `base_version`，应用时服务端校验版本。
 
-可用工具：`outline` / `read_slides`（单次≤4 页）/ `search_text` / `read_table` / `inspect_shapes` / `propose_operations`（单次≤6 条）/ `finish`。
+可用工具：`outline` / `read_slides`（单次≤4 页）/ `search_text` / `read_table` / `inspect_shapes` / `read_notes` / `inspect_xml`（看单个对象的原始 OOXML）/ `propose_operations`（单次≤6 条）/ `rewrite_text` / `consistency_check` / `vision_check` / `plan` / `undo_last` / `finish`。
 
 ### 2. 复杂 PPTX 的对象级控制
 
@@ -87,6 +87,20 @@ RENDER_SCALE=2
 
 每次上传创建会话；`#doc=<id>` 刷新可回；会话记录含指令、回复、执行轨迹、操作与版本事件；服务重启后仍存在。
 
+### 5. 进阶编辑能力（v0.3–v0.7）
+
+- **排版与适配**：`paragraph_format`（行距、段前段后、项目符号、缩进级别）、`set_text_fit`（自动缩字、垂直对齐、内边距）。
+- **形状与图片**：`set_shape_style`（纯色/渐变/主题色填充、透明度、描边、阴影、圆角、旋转翻转）、`edit_picture`（裁剪、圆角、边框）、`replace_image` 全稿同图替换（换 logo）、`add_shape` / `add_line`、`group_objects` / `ungroup`。没有文字的色块、箭头、线条同样是对象：可选中、改样式、加字、删除。
+- **表格与图表**：`table_style`（6 套预设）、`chart_from_table`（把页面上的表格直接变成原生图表）、`add_chart` / `edit_chart`、`table_mod`。
+- **页面与结构**：`add_slide`（可按版式名）、`batch_slide_ops`、`apply_layout`、`hide_slide`、`set_transition`、`set_sections`（分节）、`add_outline_slides`（按 Markdown 大纲批量生成页面，沿用当前文稿的版式与主题）。
+- **整稿外观**：`theme_rebrand` / `recolor`（可先用 `theme-preview` 看前后对比）、`font_unify` / `font_scale`、`fix_issues`。
+- **AI 文案工作台**：`POST /rewrite` 一键翻译 / 润色 / 精简 / 扩写 / 校对 / 生成讲稿，结果是以「审阅卡片」形式给出的修改；数字、链接、`{占位符}` 和段落数受保护，模型动了这些就会被拦下并说明原因。
+- **一致性检查**：`GET /consistency` 查术语大小写、全半角标点、数字与日期格式、中英文间距、重复标点、残留占位符（【待补】/TODO 等），能机械修的合成修复卡片。
+- **从大纲起步**：`POST /api/docs/create-from-outline` 用 Markdown 大纲加任意模板生成原生可编辑的初稿，再对话精改。
+- **质量与交付**：lint 设计建议、`/health` 健康评分、`/vision-check` 视觉自检、演讲者模式与排练计时、导出 PDF / 图片包 / 讲义 / 自包含 HTML / 长图 / Markdown、合并文稿、只读分享链接、审计日志。
+
+操作的字段与规则见 `references/operations.md`，端点见 `references/api.md`。
+
 ## API 摘要
 
 | 方法 | 路径 | 说明 |
@@ -104,25 +118,41 @@ RENDER_SCALE=2
 | `POST` | `/api/docs/{id}/versions/{v}/restore` | 恢复到指定版本 |
 | `GET` | `/api/docs/{id}/download` | 下载当前 PPTX |
 | `GET` | `/api/docs/{id}/slides/{n}/image` | 页面渲染图 / 缩略图 |
+| `POST` | `/api/docs/{id}/rewrite` | AI 文案：翻译/润色/精简/扩写/校对/讲稿 → 可审阅的操作 |
+| `GET` | `/api/docs/{id}/consistency` | 一致性检查 + 可自动修复的操作 |
+| `POST` | `/api/docs/create-from-outline` | Markdown 大纲 + 模板 → 新文稿 |
+| `GET` | `/api/docs/{id}/lint`、`health`、`vision-check` | 质量检查 |
+| `GET` | `/api/docs/{id}/export/{pdf,images.zip,pdf-notes,html,long-image.png,markdown}` | 导出 |
+| `GET` | `/api/docs/{id}/present`、`watch` | 演讲者模式、实时预览 |
 
-`/chat` 请求示例与 SSE 事件说明见交互式文档 `/api/docs-ui`。
+`/chat` 请求示例与 SSE 事件说明见交互式文档 `/api/docs-ui`；完整端点与请求/响应格式见 `references/api.md`。
 
 ## 目录结构
 
 ```text
-├── SKILL.md               # agent skill 入口（部署/调用/远程访问指引）
-├── scripts/setup.sh       # 一键部署脚本
+├── SKILL.md               # agent skill 入口：心智模型、能力索引、调用方式
+├── references/            # 按需阅读的细节：operations.md（操作字段）、api.md（端点）、deployment.md（部署与排障）
+├── CHANGELOG.md
+├── scripts/
+│   ├── setup.sh           # 一键部署：只拷源码、建 venv、生成 launchd 模板
+│   ├── launchd/           # macOS 服务模板（Web 服务 + 渲染 worker）
+│   └── smoke_test_v07.sh  # 对运行中的服务做全功能冒烟
 └── app/                   # 应用本体
     ├── backend/
     │   ├── main.py                 # FastAPI 路由、SSE 对话、静态托管
     │   ├── storage.py              # 文档/版本/会话/渲染文件布局与锁
     │   └── services/
-    │       ├── parse.py            # 递归解析组合、表格单元格、文本对象、bbox
-    │       ├── edits.py            # 操作校验与 python-pptx 写回
-    │       ├── render.py           # LibreOffice → PDF → PNG/缩略图
+    │       ├── parse.py            # 递归解析组合、表格单元格、文本与形状对象、bbox
+    │       ├── edits.py            # 操作校验与 python-pptx / OOXML 写回
+    │       ├── render.py           # 渲染队列 + PDF → PNG（多进程光栅化）
+    │       ├── render-worker.sh    # 渲染 worker：由 launchd 常驻，执行 LibreOffice 转换
     │       ├── agent.py            # 流式 ReAct 循环、工具、操作校验
-    │       ├── streaming.py        # OpenAI 兼容接口的 SSE 流式调用
-    │       └── ai.py               # AI 服务配置与通用文本工具
+    │       ├── streaming.py / ai.py  # OpenAI 兼容接口调用（自动适配挑剔的模型）
+    │       ├── shape_style.py / picture_edit.py / text_layout.py / shapes_draw.py   # 形状、图片、排版、绘制
+    │       ├── table_style.py / chart_build.py                                   # 表格样式、表格转图表
+    │       ├── copyedit.py / consistency.py                                      # AI 文案规划、一致性检查
+    │       ├── outline.py / exports.py / export_blocks.py                        # 大纲生成、HTML/长图/Markdown 导出
+    │       └── lint.py / health.py / vision.py / diff.py / passthrough.py / …     # 质量与保真
     ├── web/                        # 无构建 Vanilla JS 前端
     └── samples/demo.pptx           # 演示文件
 ```
@@ -131,11 +161,14 @@ RENDER_SCALE=2
 
 ## 已知边界
 
-- 只支持文字层与文本框几何编辑；图片、图表、SmartArt 以渲染图展示，不能在网页里改。
+- 文字、文本框与形状的几何、形状样式、图片裁剪、表格样式、原生图表都可改；填充/描边/阴影/圆角之外的 3-D 与复杂效果会保留但不可编辑。
 - 表格单元格支持文字与样式，不支持单独移动/缩放/删除。
-- 分组内文字只能改文字或样式。
-- 渲染为同步任务，超大文稿首次打开需要数秒；单文件限制 60 MB（服务端下发，前端自动跟随）。
+- 分组内文字只能改文字或样式；要单独移动成员需先取消组合。
+- 动画：未触碰页面上的动画会原样保留，但暂不支持新增（缺少 PowerPoint 生成的真实样本做校验）。
+- 图片导入的文字识别（OCR）依赖 macOS Vision；其他系统按纯图片导入。
+- 渲染经队列交给 worker，超大文稿首次打开需要数秒；单文件限制 60 MB（服务端下发，前端自动跟随）。
 - AI 改稿依赖外部 OpenAI 兼容 API；网关不可达时手动编辑、版本、下载仍可用。
+- 预览由 LibreOffice 渲染，与 PowerPoint/WPS 可能有细微差异；下载的文件才是准。
 
 ## 安全模型（v0.1.2 起）
 

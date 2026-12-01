@@ -1,200 +1,141 @@
 ---
 name: pptmo
-description: Deploy and drive PPT Light (pptmo), a local conversational AI PPTX editor with high-fidelity preview, versioning, and precise agent-driven edits written back to a real editable .pptx. Use this skill whenever the user wants to edit/revise/polish PowerPoint files through conversation, asks to set up or start the ppt-light service, wants AI to read a deck and make precise text/style/geometry changes, needs the PPT editing API (upload/chat-SSE/apply/download) called programmatically, or wants to expose the local service remotely via Tailscale. Also use it when the user mentions "PPT 改稿", "对话改 PPT", uploading a .pptx for AI editing, or recovering/rolling back PPT versions.
+description: Deploy and drive PPT Light (pptmo), a local conversational AI PPTX editor with high-fidelity preview, versioning, and precise agent-driven edits written back to a real editable .pptx. Use it whenever the user wants to edit, revise, polish, rebrand or translate an existing PowerPoint deck through conversation or an API; asks to set up, start, upgrade or troubleshoot the ppt-light service; wants AI to read a deck and make exact text, paragraph, shape, picture, table, chart or slide-structure changes; needs a Markdown outline turned into an editable deck on a template; wants a consistency or leftover-placeholder check before delivery; needs a deck exported as PDF, images, HTML, a long image, Markdown or a handout; or wants the local service exposed via Tailscale. Also use it for "PPT 改稿", "对话改 PPT", uploading a .pptx for AI editing, recovering or rolling back PPT versions, pptmo or ppt-light — even if the user only says "帮我改一下这个 PPT".
 ---
 
 # pptmo — Conversational AI PPTX Editor (PPT Light)
 
-A self-hosted web app: upload a `.pptx`, get a high-fidelity render, then edit it either manually (double-click text, drag boxes) or by chatting with an AI agent (ReAct loop) that reads the deck and submits **validated, reviewable operations**. Applying them writes a real editable PPTX via `python-pptx` and creates a restorable version.
+A self-hosted web app: upload a `.pptx`, get a high-fidelity render, then edit it by hand (double-click text, drag boxes) or by chatting with an AI agent that reads the deck and proposes **validated, reviewable operations**. Applying them writes a real editable PPTX with `python-pptx` and creates a restorable version.
 
-Stack: FastAPI + python-pptx + LibreOffice(`soffice`) → PDF → PyMuPDF PNG; vanilla JS frontend; any OpenAI-compatible chat API for the AI agent.
+The one rule that explains most of the design: **the AI never writes the file.** It reads through tools, proposes operations, and a person approves them (or turns on 「自动执行」). Every operation is checked against real object ids and current text before it can touch anything, and every apply creates a version. Prefer operations over scripts that edit OOXML yourself — you get the guards, the preview and the undo for free.
+
+Stack: FastAPI + python-pptx + LibreOffice → PDF → PyMuPDF PNG; vanilla JS frontend; any OpenAI-compatible chat API for the agent.
 
 ## Layout of this skill
 
 ```
-app/        # full application source (backend/ web/ samples/demo.pptx)
-scripts/    # setup.sh — one-shot environment bootstrap
+SKILL.md                    # this file: mental model, what to reach for, how to drive it
+references/
+  operations.md             # every edit operation with its exact fields — read before composing patches
+  api.md                    # every endpoint with request/response shapes — read before calling the HTTP API
+  deployment.md             # install, run as a service, rendering pipeline, env knobs, Tailscale, troubleshooting
+app/                        # the application (backend/ web/ samples/demo.pptx)
+scripts/setup.sh            # one-shot bootstrap (copies source, creates venv, writes launchd templates)
+scripts/smoke_test_v07.sh   # live smoke against a running server (all v0.7 features)
+CHANGELOG.md                # release history
 ```
 
-## When the user just wants it running (fast path)
+Read `deployment.md` when you install, run as a service, expose remotely, change limits or debug a deployment. Read `operations.md` when you compose patches or need a field name. Read `api.md` when you call endpoints other than the four in the loop below.
+
+## Quick start
 
 ```bash
-bash <skill-dir>/scripts/setup.sh <target-dir>          # copies app, creates venv, installs deps
+bash <skill-dir>/scripts/setup.sh <target-dir>          # copies app source, creates venv, installs deps
 cd <target-dir>/backend
 .venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8090
-curl -s http://127.0.0.1:8090/api/health                # {"ok": true, ...}
+curl -s http://127.0.0.1:8090/api/health                # {"ok": true, "version": "0.7.0", "ai_configured": …}
 ```
 
-Open http://127.0.0.1:8090 . Without an AI key everything works except the chat pane; with a key configured (below) AI editing unlocks.
+Open http://127.0.0.1:8090. Without an AI key everything works except the chat pane and the AI copy tools. Prerequisites: Python 3.10+ (tested on 3.12 and 3.14) and LibreOffice. Rendering hands work to a small worker (`services/render-worker.sh`) that `setup.sh` packages as a launchd template; when no worker is running the app falls back to calling LibreOffice itself, so the quick start works on a fresh machine — see `deployment.md` §3–4 for why the worker is still recommended on macOS.
 
-Prerequisites: Python 3.10+ (tested on 3.12 and 3.14), `soffice` on PATH (LibreOffice; on macOS `brew install --cask libreoffice` puts a CLI at `$(brew --prefix)/bin/soffice`). Data lives in `backend/data/docs/`; deleting a session in the UI deletes its files.
+If a server is already up, start from `/api/health`: it tells you the version, whether AI is configured, and which model answers.
 
 ## AI configuration
 
-The agent calls any **OpenAI-compatible** `/chat/completions` endpoint. Configure via `backend/.env` (chmod 600, never commit):
+`backend/.env` (chmod 600, never committed):
 
 ```dotenv
 DEEPSEEK_API_KEY=<key>
 DEEPSEEK_API_BASE=<base-url-ending-in-/v1>
 DEEPSEEK_MODEL=<model>
 RENDER_SCALE=2
-# optional: AI_MAX_STEPS=10 (2-16), AI_MAX_OPS=24 (4-60), MAX_UPLOAD_MB=60
 ```
 
-The env names say "DEEPSEEK" but the provider is arbitrary. Verified working:
+The names say `DEEPSEEK`; any OpenAI-compatible endpoint works (DeepSeek, Zhipu/bigmodel, Kimi, a local gateway). Leave the key empty rather than fake — a placeholder makes the badge green and every chat return 502. The client adapts to picky models on its own: it retries without `response_format` when a provider rejects it, and without `temperature` when the model only accepts its default (kimi-k2.6 answers "only 1 is allowed"). If chats still fail, the 502 body carries the provider's message verbatim.
 
-| Provider | BASE | MODEL | Notes |
-| --- | --- | --- | --- |
-| Zhipu coding plan | `https://open.bigmodel.cn/api/coding/paas/v4` | `glm-5.3-flash` | supports `response_format: json_object` + SSE; reasoning model, a few seconds slower per step |
-| Zhipu standard | `https://open.bigmodel.cn/api/paas/v4` | `glm-4.6` etc. | |
-| DeepSeek official | `https://api.deepseek.com/v1` | `deepseek-chat` | |
+## How editing works
 
-The client already retries without `response_format` once if an endpoint rejects it, and it tolerates `delta.reasoning_content`-style models (it only concatenates `delta.content`). Key must exist or `ai_configured` stays false — a placeholder value turns the badge green but every chat will 502, so leave it empty rather than fake.
+1. The agent calls read tools — `outline`, `read_slides` (≤ 4 pages), `search_text`, `read_table`, `inspect_shapes`, `read_notes`, `inspect_xml` (raw OOXML of one shape) — then proposes operations with `propose_operations` (≤ 6 per call, ≤ 24 per turn).
+2. For copy work it has two higher-level tools that produce reviewable operations: `rewrite_text` (translate / polish / condense / expand / proofread / speaker script) and `consistency_check`.
+3. Review mode is the default: operations appear as cards and are applied only when the user clicks apply. 「自动执行」 applies after each turn; `clear`, `delete_textbox` and `delete_slide` always wait for a person.
+4. Guards you can rely on: ids must exist; `before` (when given) must match the current text; page numbers, footers and logos are protected unless the instruction names them; one text operation per object per batch.
+5. Optimistic locking: requests carry `base_version`; if the deck changed meanwhile the server answers 409 and the operations stay staged.
+6. Every apply, restore and undo creates a version; history is never lost. Slides the operation did not touch are written back byte-for-byte, so animations and third-party extensions elsewhere in the deck survive.
 
-## How the AI edit flow works (what to tell the user)
+## What to reach for
 
-1. AI **cannot** write the file directly. It calls read tools (`outline`, `read_slides`, `search_text`, `read_table`, `inspect_shapes`), then submits ops via `propose_operations` (≤6 per call, ≤24 per turn).
-2. Default is **review mode**: operations appear as cards, applied only after the user clicks apply. The "自动执行" toggle auto-applies after the turn.
-3. Guards you can rely on: ops must target real `shape_id`s from tool output; text edits carry a `before` checked against current text (page-number/footer/logo objects are protected unless the instruction names them); grouped shapes allow text/style edits but reject geometry; every apply creates a version that can be restored (restore itself creates a new version, history is never lost).
-4. Optimistic-locking: requests carry `base_version`; if the doc changed meanwhile the server answers 409 and ops stay staged.
-5. Slide-level ops (v0.2): `duplicate_slide` (full-fidelity page copy: text/styles/pictures/tables/groups/background/notes), `add_slide` (blank page), `delete_slide`, `move_slide` — page numbers are 0-based like everywhere else. In a mixed batch, shape edits resolve against the pre-batch numbering and slide ops then run in submission order; after apply every `s{n}_…` id renumbers, so "copy a page then edit the copy" is a two-round flow (duplicate → apply → re-read → edit).
+| The user wants to… | Use |
+| --- | --- |
+| change wording, keep formatting | `edit`, `replace_text`, `highlight_text`, `set_hyperlink` |
+| translate, polish, condense, expand, proofread, or write speaker notes | `POST /api/docs/{id}/rewrite` or the agent tool `rewrite_text` |
+| fix line spacing, bullets, indentation, text that overflows or sits wrong in its box | `paragraph_format`, `set_text_fit`, `fix_issues` |
+| recolour, outline, shadow, round or rotate a shape / text box / picture | `set_shape_style`, `edit_picture` |
+| draw a block, arrow or line; group or ungroup; align; reorder | `add_shape`, `add_line`, `add_textbox`, `group_objects`, `ungroup`, `align_objects`, `z_order` |
+| restyle a table, or turn a table into a real chart | `table_style`, `table_mod`, `chart_from_table`, `add_chart`, `edit_chart` |
+| swap a logo or any repeated picture | `replace_image` with `all_occurrences: true` |
+| add, copy, delete, reorder, hide pages; give a page a layout | `add_slide`, `duplicate_slide`, `delete_slide`, `move_slide`, `batch_slide_ops`, `hide_slide`, `apply_layout` |
+| add pages from an outline, or start a new deck from an outline on a template | `add_outline_slides`, `POST /api/docs/create-from-outline` |
+| re-brand a template deck | `theme_rebrand` + `recolor`, previewed with `POST /theme-preview` |
+| change fonts everywhere | `font_unify`, `font_scale` |
+| transitions, sections, backgrounds, page numbers, document properties | `set_transition`, `set_sections`, `slide_background`, `add_page_numbers`, `edit_props` |
+| know what is still wrong before delivery | `GET /lint`, `GET /health`, `GET /vision-check`, `GET /consistency` |
+| export | `/export/pdf`, `/images.zip`, `/pdf-notes`, `/html`, `/long-image.png`, `/markdown`, `POST /merge`, `POST /share` |
+| present | `GET /api/docs/{id}/present` (speaker view + rehearsal timer) |
+| go back | versions, `POST /versions/{v}/restore`, `POST /undo`, `/compare/{a}/{b}` |
 
-## Driving it programmatically (no UI needed)
+Exact fields live in `operations.md`; endpoint shapes in `api.md`.
 
-The whole feature set is HTTP. Typical agent loop:
+## Driving it programmatically
 
 ```bash
 # 1. upload
-DOC=$(curl -s -X POST http://127.0.0.1:8090/api/docs/upload \
-  -F "file=@deck.pptx" | python3 -c 'import json,sys;print(json.load(sys.stdin)["doc_id"])')
+DOC=$(curl -s -X POST http://127.0.0.1:8090/api/docs/upload -F "file=@deck.pptx" \
+  | python3 -c 'import json,sys;print(json.load(sys.stdin)["doc_id"])')
 
-# 2. chat (SSE stream of events: start/step/thought/tool_call/tool_result/operations/summary/done)
-curl -sN -X POST http://127.0.0.1:8090/api/docs/$DOC/chat -H "Content-Type: application/json" \
-  -d '{"message":"把第4页的项目总投资改成190万，保留格式","scope":"current","slide_index":3,"base_version":0}'
-# done event contains operations[] — each has id/action/shape_id/before/after/description
+# 2. read what is on the deck (objects with ids; elements incl. shapes without text)
+curl -s http://127.0.0.1:8090/api/docs/$DOC > doc.json
 
-# 3. apply accepted operations (auto_apply=false flow)
-curl -s -X POST http://127.0.0.1:8090/api/docs/$DOC/apply -H "Content-Type: application/json" \
-  -d '{"patches":[<op objects>],"label":"AI 改稿","base_version":0}'
+# 3. apply operations (fields top-level or under "payload"; page numbers are 0-based)
+curl -s -X POST http://127.0.0.1:8090/api/docs/$DOC/apply -H 'Content-Type: application/json' \
+  -d '{"patches":[{"action":"edit","shape_id":"s0_id2","after":"新的标题"},
+                  {"action":"set_shape_style","shape_id":"s0_id5","fill":"1A1A2E","corner_radius":0.1}],
+       "label":"脚本改稿","base_version":0}'
 
-# 4. download the real pptx
+# 4. AI copy edits come back as operations too — review, then apply them the same way
+curl -s -X POST http://127.0.0.1:8090/api/docs/$DOC/rewrite \
+  -H 'Content-Type: application/json' -d '{"mode":"translate","target_lang":"英文"}' > rewrite.json
+
+# 5. download the real pptx
 curl -sO http://127.0.0.1:8090/api/docs/$DOC/download
 ```
 
-Slide-level ops (v0.2) go through the same channels — chat tool-call or direct
-`/apply` patches (all page numbers are 0-based `slide_index`, same as shape_id
-prefixes):
+For conversational edits use `POST /api/docs/{id}/chat` (SSE: `start`, `step`, `thought`, `tool_call`, `tool_result`, `operations`, `summary`, `done`; the `done` payload holds the operations and, when auto-applied, `applied_version_id`). Say 「第 N 页」 in the message to scope the turn to that slide; `scope: "deck"` widens it.
 
-```json
-{"action":"duplicate_slide","source_slide":0,"position":1,"description":"copy cover after itself"}
-{"action":"add_slide","after_slide":3,"layout_index":6}
-{"action":"delete_slide","slide":2}
-{"action":"move_slide","slide":4,"to":0}
-```
+## Workflows that work well
 
-`duplicate_slide` copies everything (text, styles, pictures, tables, groups,
-background, notes) by re-binding relationships to the same image/chart parts.
-Shape-level ops in a mixed batch resolve against the pre-batch numbering;
-after any slide-level op commits, all `s{n}_id{m}` IDs are renumbered on the
-next parse — re-read before editing the new slides. `delete_slide` is
-destructive-guarded for auto-apply like `clear`/`delete_textbox`.
+- **Re-brand a template deck**: `theme_rebrand` for theme colours and fonts → `recolor` for hard-coded hex fills → `replace_image {all_occurrences: true}` for the logo. Run `POST /theme-preview` on the first pages before applying for real.
+- **Translate a deck**: `POST /rewrite {"mode":"translate","target_lang":"…"}` on the whole deck. It returns one `edit` per object with numbers, URLs and `{placeholders}` preserved; apply them in one batch, then `GET /consistency` for leftovers.
+- **Outline → first draft → refine**: `POST /api/docs/create-from-outline` with a Markdown outline and the company template (`template` file or `template_doc_id`), then keep editing by chat. The pages are native placeholders, so fonts and colours follow the template and everything stays editable.
+- **Fix a crowded page**: `GET /lint` and `GET /vision-check?slides=N` say what is wrong (overflow, contrast, distorted pictures); `set_text_fit {autofit:"shrink"}`, `paragraph_format`, `set_shape_style` and `fix_issues` are the usual fixes.
+- **A table that should be a chart**: `chart_from_table {table_shape_id, chart_type, position:"right"}` — data comes straight from the cells, and the chart is a real chart object.
+- **Before delivery**: `GET /consistency` (term capitalisation, full/half-width punctuation, number and date formats, leftover 【待补】/TODO), `GET /health` for the score, `/export/html` or `/export/long-image.png` for a quick share.
 
-Say “第 N 页” in the message and the server auto-scopes to that slide (Chinese numerals, “首页”, "page N" all work). `scope: "deck"` widens to the whole file. SSE is plain `event:`/`data:` lines — parse incrementally; the `done` payload holds `message_id`, final `operations`, `trace`, and (if auto-apply) `applied_version_id`.
+## Things that surprise people
 
-Useful endpoints beyond these: `GET /api/sessions`, `GET /api/docs/{id}` (objects+messages in one shot), `GET /api/docs/{id}/versions`, `POST .../versions/{v}/restore`, `GET /api/docs/{id}/slides/{n}/image`. Interactive docs at `/api/docs-ui`.
+- `slide_index` is 0-based everywhere; page *selectors* (`pages` in `hide_slide`, `set_transition`, `set_sections`, `batch_slide_ops`, merge) are 1-based.
+- Object ids are `s{slide}_id{n}`; table cells append `_c{row}_{col}`, SmartArt nodes `_n{k}`. A slide-level operation renumbers every id — after `add_slide` / `duplicate_slide` / `add_outline_slides`, re-read before editing the new pages.
+- Shapes without text (colour blocks, arrows, lines) are objects with `kind: "shape"` and `text: ""`; find them under `visuals` in `read_slides` or in the doc payload's `elements`. `edit` with an `after` puts text on them.
+- `delete_textbox` deletes shapes and lines too, not only text boxes — and it is review-gated.
+- Whitespace-only fixes cannot come from the agent (the store treats them as no-ops); they arrive through `GET /consistency` → `/apply`.
+- `set_sections` records the page order as it is before the batch; keep it out of a batch that adds, deletes or moves pages.
+- `POST /apply` takes at most 100 patches; a deck-wide `rewrite` that exceeds that is truncated with `stats.remaining`.
+- Export endpoints skip hidden pages unless you pass `?include_hidden=1`.
+- The preview is LibreOffice, so it can differ slightly from PowerPoint/WPS; the downloaded file is the source of truth.
 
-## v0.5 operations (rebrand / merge / transitions / hide / lint / diff / watch)
+## Known limits
 
-Deck-wide ops go through the same `/apply` channel as patches:
+Text in table cells can be changed and styled, but cells cannot be moved or resized individually. SmartArt text is editable, its structure is not. Media, 3-D and effects beyond fill/line/shadow/corner radius are preserved but not authored. Animations are preserved on untouched slides but cannot be added yet (no PowerPoint-generated reference on hand to validate the XML against). Image import with OCR needs macOS Vision; elsewhere images come in as plain pictures. There is no authentication — keep the service on loopback or behind a private tailnet (`deployment.md` §6, §8).
 
-```json
-{"action":"theme_rebrand","payload":{"palette":{"accent1":"1A1A2E","accent2":"16213E"},"fonts":{"major":"Source Han Sans","minor":"Source Han Sans"}}}
-{"action":"recolor","payload":{"mapping":{"FF0000":"0066CC","000000":"222222"}}}
-{"action":"set_transition","payload":{"pages":"all","effect":"push","direction":"l","speed":"slow","advance_after":3}}
-{"action":"hide_slide","payload":{"pages":"2-3"}}        // show_slide unhides; parse marks slides[].hidden
-{"action":"edit_props","payload":{"title":"Q3 复盘","author":"张三","keywords":["销售","复盘"]}}
-{"action":"set_alt_text","shape_id":"s0_id4","alt_text":"柱状图：Q3 销售额"}   // pictures now appear in objects (kind=picture)
-{"action":"fix_issues","payload":{"kinds":["off_canvas","text_overflow"]}}    // deterministic lint self-fix
-```
+## Before you hand a deck back
 
-- **theme_rebrand vs recolor**: the first rewrites theme scheme colors + major/minor fonts (shapes referencing `accent1` etc. follow); the second remaps hard-coded fills (incl. gradient stops) via an exact hex mapping. Use both to re-brand a template deck.
-- **merge**: `POST /api/docs/{id}/merge` with multipart `file` (source pptx), `pages` (1-based selector, empty = all), `position` (0-based insert index). Layouts/masters/images are re-homed across the OPC package; notes travel with the page.
-- **lint**: every apply response carries `lint.issues` (text overflow / font size out of range / off-canvas / overlap warnings); `GET /api/docs/{id}/lint` checks on demand. `fix_issues` repairs deterministically (shrink font / pull back into canvas); overlaps are warn-only. Let the AI read `issues` and decide whether to fix.
-- **structural diff**: `GET /api/docs/{id}/versions/{a}/compare/{b}` now also returns `struct` — object-level added/removed, geometry changes (which axis, moved vs resized), style changes (font/size/bold/color), matched by `shape_id` per page. JSON for AI consumption.
-- **watch**: open `GET /api/docs/{id}/watch` in a browser — split-pane live preview. Changes publish SSE events on `GET /api/docs/{id}/events` (`hello` on connect, `changed` with version/touched_slides on every commit: apply/chat-auto-apply/undo/restore/merge).
-- **hidden pages & export**: export PDF / images.zip / pdf-notes skip hidden slides by default; add `?include_hidden=1` to include them. Outline marks hidden pages「（已隐藏）」.
-
-## v0.6 operations (vision 闭环 / passthrough / 设计建议 / OCR / 演讲者 / 图表 / 版式 / 预览 / 并发 / 健康分)
-
-- **vision 自检闭环**: `GET /api/docs/{id}/vision-check?slides=0,2` 把渲染 PNG 喂多模态模型（需 key 支持视觉，`VISION_MODEL` 可单独指定，默认沿用 DEEPSEEK_MODEL），返回 `issues[]`（overflow/garbled/layout/contrast）+ 设计建议；agent 对话里会自动调用 vision_check 工具并自提案修复；apply 响应带 `vision_check_url`；前端「👁 自检」按钮。
-- **OOXML passthrough**: apply/merge 只重写被编辑的 slide part，未触碰页（含 rels/notes）原字节回写——动画 timing、第三方扩展元素不再因「改别处」丢失。`PPTMO_PASSTHROUGH=0` 关闭（退回 python-pptx 整包重序列化）。
-- **设计建议引擎**: lint 在 v0.5 四类几何检查外新增 `font_hierarchy`（同页标题<正文）/`low_contrast`（WCAG 3:1，含主题色解析）/`image_distorted`（非等比拉伸；裁剪图与 <8px 占位图豁免），全部 issue 带 `suggestion`「设计师会怎么改」。
-- **图片 OCR 导入**: `POST /api/docs/import-images` 默认本机 OCR（macOS Vision via pyobjc），文字行生成可编辑原生文本框叠在图片上层；`ocr=0` 关闭，OCR 不可用自动退回 v0.4 纯图片页。响应带 `ocr` 统计。
-- **演讲者模式**: `GET /api/docs/{id}/present` 全屏演示（渲染 PNG 直放）+ 演讲者视图（下一页预览/备注/总与本页双计时、暂停/重置）；←→/空格翻页，S 切视图，F 全屏。前端「▶ 演示」按钮直达。
-- **原生图表**: `{"action":"add_chart","slide_index":0,"chart_type":"column|bar|bar_h|line|pie|area|doughnut","categories":[...],"series":[{"name":"营收","values":[1,2]}],"title":...,"bbox_emu":...}` 创建真图表（PowerPoint 可双击改数据）；值数量必须=类目数量，饼图/环形图单系列；`GET /api/docs/{id}` 的 objects 里图表以 `kind:"chart"` 出现，可继续 edit_chart。
-- **母版版式**: `GET /api/docs/{id}/layouts` 列出全部母版版式（名称/占位符/在用页数）；`add_slide` 支持 `layout_name`（中英等价匹配），缺省自动套用全稿最常用版式（品牌一致）；`layout_index` 仍然优先。
-- **重主题预览**: `POST /api/docs/{id}/theme-preview` body `{"patches":[theme_rebrand/recolor 操作],"slides":[0,1]}`——副本上应用并渲染 before/after 对比图（URL 直接可看），真文档一字节不动；确认后照常 POST /apply。对比图只留最近 3 份。
-- **并发渲染**: PDF→PNG 光栅化多进程并行（默认 min(4,CPU)，`PPTMO_RASTER_WORKERS` 调整），大文档预览明显提速；失败自动回退串行。
-- **健康报告**: `GET /api/docs/{id}/health` 返回 0-100 分 + A/B/C/D 档（lint 扣分/乱码符号/字体统一度/统计），`checks` 明细可解释每项扣分；apply 响应也带 `health` 摘要，AI 每轮改完可引用「还差多少分」。
-
-## Remote access via Tailscale
-
-Best practice: keep uvicorn bound to `127.0.0.1` and publish through `tailscale serve` (auto-HTTPS, tailnet-only, streams SSE fine). **Since v0.1.2 the app runs a request guard** (anti drive-by / DNS-rebinding), so proxied browser traffic needs the public host whitelisted in `backend/.env` or every cross-origin POST gets 403:
-
-```dotenv
-TRUSTED_HOSTS=macbookpro.example.ts.net
-TRUSTED_ORIGINS=https://macbookpro.example.ts.net:9443
-```
-
-(Hostnames listed in TRUSTED_ORIGINS are trusted automatically; loopback is always trusted, so plain `curl` keeps working.)
-
-```bash
-tailscale serve --bg --https=9443 http://127.0.0.1:8090
-tailscale serve status        # prints https://<host>.<tailnet>.ts.net:9443/
-```
-
-On macOS with a **homebrew userspace** tailscaled (common on agent boxes), the CLI must point at its socket or every command fails with "failed to connect to local tailscaled":
-
-```bash
-TS="tailscale --socket=$HOME/.local/state/tailscale/tailscaled.sock"
-$TS serve --bg --https=9443 http://127.0.0.1:8090
-```
-
-Find the socket via `ps aux | grep tailscaled` (`--socket=` flag). Userspace mode has **no tun device**, so bare connections to the machine's 100.x IP will NOT work — `serve` is the way. To test from the serving machine itself in userspace mode, route through its SOCKS5 proxy: `curl --proxy socks5h://127.0.0.1:1055 https://<host>.<tailnet>.ts.net:9443/api/health` (note: curl sends no Origin header, so the guard passes it — this does NOT prove browser access works; check the TRUSTED_* config). Undo with `tailscale serve --https=9443 off`.
-
-**Coexisting with other serve users (important).** All serve entries share one config table on the node; different ports coexist by design, but the same port is **last-writer-wins** — issuing `serve --https=443 ...` silently replaces whatever 443 pointed at. Port 443 is the "default" everyone (humans and agent bots) tends to grab. So: always publish this app on a dedicated high port (9443 here) and leave 443 alone; check `tailscale serve status` first to see which ports are taken. If full isolation is ever required (multiple tenants fighting over serve), the escalation path is a second tailscaled instance with its own `--state`/`--socket` (a separate tailnet node, needs its own login), but a distinct port on the shared daemon is almost always enough.
-
-Do NOT rebind uvicorn to `0.0.0.0` instead: the app has no auth and open CORS; the tailnet HTTPS proxy is the only exposure that keeps it private.
-
-## Environment knobs (v0.1.5)
-
-| Env | Default | Meaning |
-| --- | --- | --- |
-| `TRUSTED_HOSTS` | loopback | extra Host names accepted (reverse proxy) |
-| `TRUSTED_ORIGINS` | loopback | extra browser Origins accepted; hostnames auto-trusted |
-| `MAX_JSON_BODY_MB` | 2 | cap for JSON request bodies (apply/chat) |
-| `AUTO_APPLY_DESTRUCTIVE` | 0 | allow auto-apply of delete_textbox/clear/delete_slide |
-| `AI_CONCURRENCY` | 2 | max simultaneous agent chats (429 beyond) |
-| `RENDER_QUEUE_MAX` | 4 | queued renders before 429 |
-| `RENDER_MAX_PAGES` | 500 | LibreOffice render page cap |
-| `PARSE_MAX_SLIDES` | 500 | upload rejected (413) above this |
-| `PARSE_MAX_SHAPES` | 5000 | shapes cap (recursive groups incl.) |
-| `PARSE_MAX_GROUP_DEPTH` | 20 | nested group cap |
-| `MAX_VERSIONS` | 50 | versions kept per doc (old pruned with renders) |
-| `AI_MAX_STEPS` / `AI_MAX_OPS` | 10 / 24 | agent loop limits (2–16 / 4–60) |
-| `MAX_UPLOAD_MB` | 60 | upload cap; served to the frontend |
-
-Behavior notes (v0.1.1–v0.1.5): chat finalize persists even on client disconnect; `/apply` marks exactly the sourced message (send `assistant_message_id`), partial applies recorded as `partial_applies`; out-of-range "第 N 页" → 400; `pending_operations` field keeps staged ops alive past message trimming; renders happen outside the doc lock (two-phase commit with version re-check).
-
-## Troubleshooting
-
-- **`ai_configured: false`** in `/api/health` → missing/empty `DEEPSEEK_API_KEY`; env is read at process start, so restart after editing `.env`.
-- **Chat 502 / "AI 服务异常"** → wrong base URL (must include `/v1`-style suffix the provider expects), invalid/expired key, or proxy interference; the backend honors `HTTPS_PROXY`.
-- **Upload 400 “无法解析 PPTX”** → corrupt or non-pptx; only `.pptx` (no `.ppt`).
-- **First open of a big deck is slow** → LibreOffice renders synchronously (all pages, 2x PNG); tens of seconds for 50+ pages is normal, later versions only rerender once per apply.
-- **`render/` grows unboundedly** → every version keeps full-page PNGs by design; clean old `backend/data/docs/<id>/render/vN/` dirs if disk matters (thumbnails of old versions will 404 harmlessly).
-- **Port 8090 busy** → launch with `--port 8091`, or run `python main.py` which reads `PORT`/`HOST` env vars.
-
-## Known limits (set expectations honestly)
-
-Text layer + textbox geometry only — pictures/charts/SmartArt render but can't be edited (whole slides containing them can still be duplicated/moved since v0.2); table cells accept text/style but not move/resize; grouped text can be reworded but not repositioned; fonts may render slightly differently vs PowerPoint (LibreOffice rasterizes the preview; the downloaded file opens fine in PowerPoint/WPS). 60 MB upload cap. No multi-user auth — keep it behind localhost or a private tailnet.
+`GET /api/health` on the document gives a 0–100 score with explainable deductions, `GET /lint` lists concrete issues, and `GET /consistency` catches copy-level slips. A quick `GET /vision-check?slides=…` on the pages you changed catches what rules cannot see. When something looks off, `POST /undo` or restore an earlier version — nothing is ever lost.

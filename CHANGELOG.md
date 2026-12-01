@@ -1,5 +1,74 @@
 # Changelog
 
+## v0.7.0 — 对标 hands-on-deck / Office-PowerPoint-MCP / pptx-nova / OpenAI validate-data：编辑深度 + AI 文案 + 交付 (2026-12-02)
+
+对标依据：Agent Skills Hub / awesome-codex-ppt-skills 榜单（最新一次实测为 2026-10，
+12 月的排名未查到）与同类工具公开的能力清单。本次对标挑出的空白项是「形状/连线绘制」
+「形状与图片效果」「保留格式的整稿翻译」「数字与残留占位符校验」「大纲先行」；
+动画因本机没有 PowerPoint 生成的真实样本可做 XML 校验，明确不做。
+
+1. 形状样式 `set_shape_style` — 纯色/渐变/主题色填充、透明度、描边（13 种线型）、
+   阴影开关、圆角、旋转与翻转；作用于自动形状、文本框、图片、连接符与组内成员——
+   对标 Office-PowerPoint-MCP / hands-on-deck set-style
+2. 段落排版与文本适配 — `paragraph_format`（行距、段前段后、项目符号、缩进级别，
+   表格单元格同样可用）、`set_text_fit`（自动缩字/随文字调整、垂直对齐、内边距），
+   预防溢出而不是事后修复——对标 bundled pptx skill 的文字预算思路
+3. 绘制与组织 — `add_shape`（12 类形状，中英别名，创建时可直接带样式）、`add_line`
+   （虚线、箭头端点）、`group_objects` / `ungroup`（含缩放组合的坐标换算）、
+   `set_sections`（PowerPoint 分节）+ `GET /sections`；agent 新增 `inspect_xml`
+   只读工具查看原始 OOXML——对标 hands-on-deck、Office-PowerPoint-MCP add_connector
+4. 图片编辑 — `edit_picture`（裁剪、圆角、边框、还原）；`replace_image` 增加
+   `all_occurrences`，全稿（含版式与母版）同一张图片一并替换，一条操作换 logo——
+   对标 hands-on-deck deck-wide media swap
+5. 表格样式 `table_style` — 6 套预设（表头+隔行底纹 / 仅表头 / 简洁网格 / 斑马纹 /
+   极简 / 深色表头）加逐项覆盖；显式写法，LibreOffice 预览与 PowerPoint 一致
+6. 表格转图表 `chart_from_table` — 直接读取页面上的表格生成原生图表（自动判断表头
+   方向，解析 `1,200` / `12%` / `1.2万` / `3.5亿` / `5k`），可放右侧、下方或顶替表格
+7. AI 文案工作台 — `POST /api/docs/{id}/rewrite` 与 agent 工具 `rewrite_text`：
+   翻译 / 润色 / 精简 / 扩写 / 校对 / 生成讲稿，结果是可审阅的 `edit` / `edit_notes`
+   操作；数字、链接、邮箱、`{占位符}` 与段落数受保护，越界的改动被拦下并给出原因；
+   超过 100 条时分批提示——对标 pptx-nova 翻译、codex-slides 时长/受众变体
+8. 一致性检查 — `GET /api/docs/{id}/consistency` 与 agent 工具 `consistency_check`：
+   11 类纯规则检查（术语大小写、全半角标点、数字与日期格式、中英文间距、重复标点、
+   标点前空格、引号与省略号样式、边缘空白、残留占位符【待补】/TODO），机械可修的
+   合成「一个对象最多一条」修复操作——对标 OpenAI validate-data、lark-slides 硬约束清单
+9. 大纲生成初稿 — `POST /api/docs/create-from-outline`（Markdown 大纲 + 任意模板 →
+   原生可编辑初稿，版式自动匹配，字体配色随模板）与 `add_outline_slides` 操作
+   （在现有文稿里按大纲批量加页）——对标 ai-ppt-auto-composer「大纲先行」
+10. 导出扩展 — 自包含 HTML 播放页（键盘/进度/备注/全屏/缩略图网格/hash 路由）、
+    长图（单列或网格）、Markdown（标题、项目符号、表格、图片与图表占位、讲稿备注）——
+    对标 guizang HTML decks、codex-slides 交付
+
+### 修复（均为旧版本遗留）
+
+- agent 调不到的操作：`add_chart`（v0.6）以及 v0.5 的 `set_transition`、`hide_slide`、
+  `show_slide`、`edit_props`、`set_alt_text`、`fix_issues` 登记在动作表里却没有校验分支，
+  一提就被拒「不支持的操作」；现已全部可用
+- `edit_props` 在应用层会把操作的 `description` 写进文档的「备注」属性
+- `batch_slide_ops` 的 `pages` 传列表时去重键不可哈希，整批 `add_batch` 崩溃
+- 模型只接受默认 temperature 时（线上换成 kimi-k2.6 后报
+  `invalid temperature: only 1 is allowed`），agent 对话循环、旧版校验与视觉自检三处
+  调用每一步都失败；现在统一按「报错提到 temperature 就去掉它，否则去掉
+  response_format，最后两者都去掉」的阶梯重试
+- 没有文字的形状（色块、箭头、线条、空文本框）此前不进对象清单，agent 看不见也改不了；
+  现在以 `kind=shape` 收录（带几何类型与是否有文本框），可改样式、组合、移动、加字、删除
+- 渲染部署：队列目录默认值写死为某台机器的路径；`setup.sh` 用 `cp -R` 会把正在使用的
+  检出里的 `data/`（用户文稿）、`.venv/`、`.env` 一并复制到新部署；没有渲染 worker 时
+  预览必然等到超时。现在队列默认随应用目录，超时未认领自动回退进程内调用 LibreOffice，
+  `setup.sh` 只复制源码并生成 launchd 服务模板
+- Markdown 导出每页标题出现两次
+- `shape_style` 会把不合法的线型取值 `dashDotDot` 原样写进文件（合法的是 `lgDashDotDot`）
+
+### 工程与文档
+
+- SKILL.md 重构：从按版本罗列（200 行）改为心智模型 + 按任务的能力索引 + 工作流套路
+  （141 行），细节下沉到 `references/operations.md`、`references/api.md`、
+  `references/deployment.md`；描述字段补充新能力的触发语境
+- 新引擎模块彼此独立、不依赖 `edits.py` / `agent.py`，操作经既有校验与写回管道
+- 测试 624 → 1590，Python 3.12 与 3.14（线上服务所用）下均全部通过
+- 冒烟脚本 `scripts/smoke_test_v07.sh`（25 项，对运行中的服务执行，真实渲染与模型调用）
+- 对标动画、MCP 适配器、画布标注改稿、PowerPoint 批注读写留待后续版本
+
 ## v0.6.0 — 对标 2026-11 最新 Top5，渲染验证闭环 + 保真 + 可编辑性 (2026-11-26)
 
 对标 guizang-ppt-skill / ppt-master / image-to-editable-ppt-skill / KitionAI
