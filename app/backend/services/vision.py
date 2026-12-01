@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-from .ai import AIServiceError, fallback_body
+from .ai import AIServiceError, env_number, fallback_body
 
 # 每页最多回报的问题条数（防模型絮叨撑爆 observation）
 MAX_ISSUES_PER_PAGE = 8
@@ -121,7 +121,7 @@ def _post_chat(messages: List[Dict[str, Any]], max_tokens: int = 1200) -> Dict[s
     body: Dict[str, Any] = {
         "model": _model(),
         "messages": messages,
-        "temperature": 0.1,
+        "temperature": env_number("AI_TEMPERATURE", 0.1),
         "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
     }

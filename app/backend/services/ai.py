@@ -126,6 +126,20 @@ def _strip_json(raw: str) -> str:
     return text
 
 
+def env_number(name: str, default):
+    """AI_TEMPERATURE / AI_MAX_TOKENS 的覆盖值。
+
+    运维可以用它把挑剔的模型钉在合法取值上（如 kimi-k2.6 配 AI_TEMPERATURE=1）。
+    没设置或写错了就用默认值——配置笔误不该让整次模型调用崩掉。"""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw) if isinstance(default, int) else float(raw)
+    except ValueError:
+        return default
+
+
 def fallback_body(
     payload: Dict[str, Any], error_text: str, dropped: set
 ) -> Optional[Dict[str, Any]]:
@@ -161,8 +175,8 @@ def _call_deepseek(
     payload: Dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
+        "temperature": env_number("AI_TEMPERATURE", temperature),
+        "max_tokens": env_number("AI_MAX_TOKENS", max_tokens),
         "response_format": {"type": "json_object"},
     }
     last_error: Optional[str] = None

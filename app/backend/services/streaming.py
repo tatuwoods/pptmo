@@ -23,8 +23,8 @@ def stream_chat_json(
     payload: Dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
+        "temperature": ai.env_number("AI_TEMPERATURE", temperature),
+        "max_tokens": ai.env_number("AI_MAX_TOKENS", max_tokens),
         "stream": True,
         "response_format": {"type": "json_object"},
     }

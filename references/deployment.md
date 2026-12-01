@@ -124,6 +124,8 @@ Leave the key empty rather than fake: a placeholder turns the "AI" badge green b
 | `PPTMO_SOFFICE` | auto-detect | path to the LibreOffice `soffice` binary |
 | `PPTMO_PASSTHROUGH` | 1 | write untouched slide parts back byte-for-byte after apply/merge; `0` reserialises the whole package |
 | `VISION_MODEL` | `DEEPSEEK_MODEL` | model used by the vision self-check; must accept images |
+| `AI_TEMPERATURE` | 0.1–0.25 per call | override for every model call. Pin a model that only accepts its default (kimi-k2.6: `1`). Without it the client still copes: it retries without the field when the provider rejects it |
+| `AI_MAX_TOKENS` | 4000 (8000 in the agent loop) | output budget per model call |
 | `AI_MAX_STEPS` / `AI_MAX_OPS` | 10 / 24 | agent loop limits (2–16 steps, 4–60 ops per turn) |
 | `AI_CONCURRENCY` | 2 | simultaneous agent chats (429 beyond) |
 | `MAX_UPLOAD_MB` | 60 | upload cap; served to the frontend |

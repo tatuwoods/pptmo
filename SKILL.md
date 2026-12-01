@@ -51,7 +51,7 @@ DEEPSEEK_MODEL=<model>
 RENDER_SCALE=2
 ```
 
-The names say `DEEPSEEK`; any OpenAI-compatible endpoint works (DeepSeek, Zhipu/bigmodel, Kimi, a local gateway). Leave the key empty rather than fake — a placeholder makes the badge green and every chat return 502. The client adapts to picky models on its own: it retries without `response_format` when a provider rejects it, and without `temperature` when the model only accepts its default (kimi-k2.6 answers "only 1 is allowed"). If chats still fail, the 502 body carries the provider's message verbatim.
+The names say `DEEPSEEK`; any OpenAI-compatible endpoint works (DeepSeek, Zhipu/bigmodel, Kimi, a local gateway). Leave the key empty rather than fake — a placeholder makes the badge green and every chat return 502. The client adapts to picky models on its own: it retries without `response_format` when a provider rejects it, and without `temperature` when the model only accepts its default (kimi-k2.6 answers "only 1 is allowed"). To pin the value instead, set `AI_TEMPERATURE` (and `AI_MAX_TOKENS`) in `.env`; a malformed value is ignored. If chats still fail, the 502 body carries the provider's message verbatim.
 
 ## How editing works
 

@@ -4188,6 +4188,12 @@ SYSTEM_PROMPT = (
     "- 保持原意与事实，不编造数据、案例、人名、机构或结论；保留数字、单位、专有名词、英文缩写。\n"
     "- 保持版式：默认只改文字；只有用户明确要求时才改字体、字号、颜色、位置或尺寸。"
     "新增文本框必须给精确 EMU 坐标。\n"
+    "- 果断执行：用户已授权你直接改稿。能合理推断的意图就按最合理方案直接做完，"
+    "不要反问「需要我…吗」；有多个合理方案时选最贴近用户原话的那个，并在 reply 里"
+    "说明你选了什么、想调整可以怎么说。只有完全无法推断目标对象时才用 question。\n"
+    "- 改文字保样式：edit 文本时保持原字体、字号、颜色、加粗与位置不变；"
+    "新增独立元素（日期、标注、图注等）时先 inspect 同页相近元素，复用其字体/字号/颜色，"
+    "除非用户明确要求新样式；禁止让新文字套用不相干大标题的样式。\n"
     "- 风格模仿：当用户给出参考页（如「照第 3 页的风格」「和封面保持一致」）时，"
     "先 read_slides/inspect_shapes 读取参考页，分析其字体、字号、配色、对齐与版式规律，"
     "再在新页或目标页中复用这些规律（新增文本框沿用参考页的字体与颜色），不要凭空发明风格。\n"
@@ -4362,12 +4368,21 @@ def run_stream(
 
     today = datetime.now().astimezone().strftime("%Y年%m月%d日")
     language = detect_language(instruction)  # E22：默认中文，英文提问切英文
+    mode_note = (
+        "本轮为自动执行模式：你提交的操作会在本轮结束后由系统自动应用并保存为新版本，"
+        "无需用户再点确认。因此回复中禁止说「等待确认应用」「请确认」，要说「已完成并保存为新版」。"
+        "若任务必须分多轮（如复制页面/形状后编辑副本），在第一轮回复末尾明确写"
+        "「回复『继续』我将完成剩余步骤」，且下一轮要把剩余步骤一次做完，不要中途再停下询问。"
+        if auto_apply
+        else "本轮为审阅模式：操作提交后需用户在界面确认才应用，回复中应说明「已准备好修改，确认后生效」。"
+    )
     conversation: List[Dict[str, str]] = [
         {
             "role": "system",
             "content": (
                 f"{SYSTEM_PROMPT}\n\n{LANGUAGE_DIRECTIVES[language]}\n\n当前日期：{today}。"
-                "用户说“今天/明天/本月”等相对日期时，以该日期为准换算成具体日期。"
+                "用户说“今天/明天/本月”等相对日期时，以该日期为准换算成具体日期。\n\n"
+                f"{mode_note}"
             ),
         },
         {
@@ -4417,7 +4432,7 @@ def run_stream(
                         emit, "token", {"step": current_step, "delta": piece, "text": piece}
                     ),
                     temperature=0.2,
-                    max_tokens=4000,
+                    max_tokens=ai.env_number("AI_MAX_TOKENS", 8192),
                 )
                 break
             except ai.AIServiceError as exc:
