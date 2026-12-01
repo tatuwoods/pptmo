@@ -29,10 +29,10 @@ def stream_chat_json(
         "response_format": {"type": "json_object"},
     }
     last_error = "AI 调用失败"
-    for attempt in range(2):
-        body = dict(payload)
-        if attempt == 1:
-            body.pop("response_format", None)
+    body = dict(payload)
+    dropped: set = set()
+    network_retries = 1
+    while True:
         try:
             response = requests.post(
                 f"{base}/chat/completions",
@@ -43,14 +43,24 @@ def stream_chat_json(
             )
         except requests.RequestException as exc:
             last_error = f"AI 请求失败：{exc}"
-            continue
+            if network_retries > 0:
+                network_retries -= 1
+                continue
+            break
         if response.status_code >= 400:
             text = response.text[:400]
             response.close()
             last_error = f"AI 返回 {response.status_code}：{text}"
-            if response.status_code in (400, 422) and attempt == 0:
-                continue
-            break
+            # 模型只接受默认 temperature 时先去掉它，其余情况去掉 response_format，最后两者都去掉
+            nxt = (
+                ai.fallback_body(payload, text, dropped)
+                if response.status_code in (400, 422)
+                else None
+            )
+            if nxt is None:
+                break
+            body = nxt
+            continue
         content_type = str(response.headers.get("content-type") or "").lower()
         try:
             if "text/event-stream" not in content_type:
@@ -64,15 +74,19 @@ def stream_chat_json(
             response.close()
         if not content.strip():
             last_error = "AI 流式响应为空"
-            if attempt == 0:
-                continue
-            break
+            nxt = ai.fallback_body(payload, "", dropped)
+            if nxt is None:
+                break
+            body = nxt
+            continue
         try:
             return _parse(content), content
         except ai.AIServiceError as exc:
             last_error = str(exc)
-            if attempt == 0:
-                continue
+            nxt = ai.fallback_body(payload, "", dropped)
+            if nxt is None:
+                break
+            body = nxt
     raise ai.AIServiceError(last_error)
 
 def _parse(content):

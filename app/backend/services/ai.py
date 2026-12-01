@@ -126,6 +126,30 @@ def _strip_json(raw: str) -> str:
     return text
 
 
+def fallback_body(
+    payload: Dict[str, Any], error_text: str, dropped: set
+) -> Optional[Dict[str, Any]]:
+    """请求被 400/422 拒绝后给出下一档请求体；没有下一档就返回 None。
+
+    有些模型只接受默认 temperature（kimi-k2.6 报 "invalid temperature: only 1 is allowed"），
+    带着固定 temperature 的请求会整批失败。所以报错里提到 temperature 时先把它去掉；
+    其余情况沿用老规矩去掉 response_format；最后一档两者都去掉。dropped 记录已去掉的字段。"""
+    body = dict(payload)
+    text = (error_text or "").lower()
+    if "temperature" in text and "temperature" not in dropped:
+        dropped.add("temperature")
+    elif "response_format" not in dropped:
+        dropped.add("response_format")
+    elif "temperature" not in dropped:
+        dropped.add("temperature")
+    else:
+        return None
+    # 每一档都从原始请求体出发，去掉「到目前为止」积累的全部字段——只去这一档的会把前面去掉的又带回来
+    for name in dropped:
+        body.pop(name, None)
+    return body
+
+
 def _call_deepseek(
     messages: List[Dict[str, str]], temperature: float = 0.2, max_tokens: int = 2500
 ) -> Dict[str, Any]:
@@ -142,10 +166,10 @@ def _call_deepseek(
         "response_format": {"type": "json_object"},
     }
     last_error: Optional[str] = None
-    for attempt in range(2):
-        body = dict(payload)
-        if attempt == 1:
-            body.pop("response_format", None)
+    body = dict(payload)
+    dropped: set = set()
+    network_retries = 1
+    while True:
         try:
             response = requests.post(
                 f"{base}/chat/completions",
@@ -158,16 +182,29 @@ def _call_deepseek(
             )
         except requests.RequestException as exc:
             last_error = f"AI 请求失败：{exc}"
-            continue
-        if response.status_code >= 400:
-            last_error = f"AI 返回 {response.status_code}：{response.text[:300]}"
-            if response.status_code in (400, 422) and attempt == 0:
+            if network_retries > 0:
+                network_retries -= 1
                 continue
             break
+        if response.status_code >= 400:
+            last_error = f"AI 返回 {response.status_code}：{response.text[:300]}"
+            nxt = (
+                fallback_body(payload, response.text, dropped)
+                if response.status_code in (400, 422)
+                else None
+            )
+            if nxt is None:
+                break
+            body = nxt
+            continue
         try:
             return response.json()
         except ValueError:
             last_error = "AI 返回的不是有效 JSON"
+            nxt = fallback_body(payload, "", dropped)
+            if nxt is None:
+                break
+            body = nxt
     raise AIServiceError(last_error or "AI 调用失败")
 
 

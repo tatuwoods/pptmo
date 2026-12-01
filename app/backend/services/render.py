@@ -4,7 +4,7 @@ import math
 import os
 import shlex
 import shutil
-import subprocess  # noqa: F401  保留给非队列路径
+import subprocess
 import threading
 import time
 import uuid
@@ -58,6 +58,70 @@ def _timeout_s() -> int:
         return max(1, int(os.getenv("RENDER_TIMEOUT_S", "180")))
     except (TypeError, ValueError):
         return 180
+
+
+def _queue_dir() -> Path:
+    """渲染队列目录：PPTMO_RENDER_QUEUE 覆盖；缺省随应用走（<backend>/data/render-queue）。
+
+    与 render-worker.sh 的缺省值是同一条规则，所以部署到任何目录，后端与 worker 不用配置就能对上。"""
+    raw = os.getenv("PPTMO_RENDER_QUEUE")
+    if raw:
+        return Path(raw)
+    return Path(__file__).resolve().parent.parent / "data" / "render-queue"
+
+
+def _worker_wait_s() -> int:
+    """等 worker 认领的秒数。超过仍无人认领就视为没有 worker，回退为进程内直接调用 soffice。
+
+    worker 每秒轮询一次，缺省 12 秒足够宽裕；设为 0 等于不等（仅在确定没有 worker 时使用）。"""
+    try:
+        return max(0, int(float(os.getenv("PPTMO_RENDER_WORKER_WAIT_S", "12"))))
+    except (TypeError, ValueError):
+        return 12
+
+
+# worker 一接单就会在输出目录里建这两个东西（profile 目录 + 日志），后端据此判断"已被认领"，
+# 而不必等 task 文件消失——旧版 worker 要到渲染结束才删 task 文件。
+_WORKER_CLAIM_MARKERS = (".worker-profile", ".worker-log")
+
+
+def _worker_claimed(out_dir: Path) -> bool:
+    return any((out_dir / name).exists() for name in _WORKER_CLAIM_MARKERS)
+
+
+def _soffice_path() -> Optional[str]:
+    for cand in (
+        os.getenv("PPTMO_SOFFICE"),
+        shutil.which("soffice"),
+        shutil.which("libreoffice"),
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+    ):
+        if cand and Path(cand).exists():
+            return cand
+    return None
+
+
+def _convert_direct(pptx_path: Path, out_dir: Path, profile: Path) -> None:
+    """进程内直接转换（v0.2.2 之前的路径），作为没有渲染 worker 时的回退。"""
+    soffice = _soffice_path()
+    if not soffice:
+        raise RenderError(
+            "没有渲染 worker 在运行，也找不到 LibreOffice（soffice）："
+            "请安装 LibreOffice，或启动 scripts 里的 render-worker.sh"
+        )
+    profile.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        soffice,
+        "-env:UserInstallation=file://{}".format(profile),
+        "--headless", "--norestore", "--nologo", "--nodefault",
+        "--convert-to", "pdf",
+        "--outdir", str(out_dir),
+        str(pptx_path),
+    ]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=_timeout_s(), check=False)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise RenderError("LibreOffice 转换失败：{}".format(type(exc).__name__)) from exc
 
 
 # ---------- v0.6 #9：逐页并发光栅化（LibreOffice 整档转 PDF 后的 PNG 瓶颈） ----------
@@ -247,6 +311,9 @@ def _render_pptx_locked(
     for item in out_dir.iterdir():
         if item.is_file():
             item.unlink()
+        elif item.name in _WORKER_CLAIM_MARKERS:
+            # 上一轮渲染留下的认领标记；不清掉会被误判为"worker 已接单"
+            shutil.rmtree(item, ignore_errors=True)
 
     profile = out_dir / f"_lo-profile-{uuid.uuid4().hex}"
     profile.mkdir(parents=True, exist_ok=True)
@@ -254,19 +321,18 @@ def _render_pptx_locked(
     # ── 队列模式（v0.2.2）：转换交给 launchd 常驻 worker（Aqua 会话直接子进程）执行。
     # uvicorn(launchd) 直接 spawn 的 soffice 在 launchd 会话链里会丢全部 CJK 字形
     # （只剩 ASCII），而 launchd 直接派生的 bash worker 渲染正常（实测对照）。
-    queue_dir = Path(os.getenv(
-        "PPTMO_RENDER_QUEUE",
-        "/Users/tt06/.agents/skills/pptmo/app/backend/data/render-queue",
-    ))
+    # v0.7：一定时间内没有 worker 认领就回退为进程内直接转换，纯 setup.sh 部署也能出预览。
+    queue_dir = _queue_dir()
     queue_dir.mkdir(parents=True, exist_ok=True)
     task_id = f"{uuid.uuid4().hex}"
     task_file = queue_dir / f"{task_id}.task"
     done_file = task_file.with_suffix(".task.done")
     task_file.write_text(f"{pptx_path}\t{out_dir}\t{scale}\n")
 
-    # 等待 worker 完成（task 文件被认领移除 + done 文件出现；PDF 就绪即成功）
     deadline = time.monotonic() + _timeout_s()
+    claim_deadline = time.monotonic() + _worker_wait_s()
     worker_failed = None
+    direct = False
     while time.monotonic() < deadline:
         if done_file.exists():
             marker = done_file.read_text().strip()
@@ -275,7 +341,23 @@ def _render_pptx_locked(
             break
         if not task_file.exists() and any(out_dir.glob("*.pdf")):
             break  # 已被认领且产出就绪
-        time.sleep(1)
+        if (
+            not direct
+            and time.monotonic() >= claim_deadline
+            and task_file.exists()
+            and not _worker_claimed(out_dir)
+        ):
+            # 没有 worker 认领：收回任务，改为进程内直接转换。
+            # unlink 失败说明 worker 恰在此刻接单，那就继续等它。
+            try:
+                task_file.unlink()
+            except FileNotFoundError:
+                claim_deadline = deadline
+            else:
+                direct = True
+                _convert_direct(pptx_path, out_dir, profile)
+                break
+        time.sleep(0.5)
     if worker_failed:
         raise RenderError(f"render worker failed: {worker_failed}")
     if time.monotonic() >= deadline and not any(out_dir.glob("*.pdf")):
@@ -288,7 +370,7 @@ def _render_pptx_locked(
 
     pdfs = sorted(out_dir.glob("*.pdf"))
     if not pdfs:
-        raise RenderError("render worker produced no PDF")
+        raise RenderError("no PDF produced" if direct else "render worker produced no PDF")
 
     pdf_path = pdfs[0]
     try:

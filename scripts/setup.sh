@@ -39,7 +39,17 @@ if ! command -v soffice >/dev/null && ! command -v libreoffice >/dev/null; then
 fi
 
 mkdir -p "$TARGET"
-cp -R "$SRC/." "$TARGET/"
+# 只复制源码。正在使用的检出里 backend/ 下会有 data/（用户文稿）、.venv/、.env 和缓存，
+# 这些属于那台机器上的运行态，不能带到新部署里。
+if command -v rsync >/dev/null 2>&1; then
+  rsync -a --exclude 'data/' --exclude '.venv/' --exclude '__pycache__/' \
+    --exclude '.env' --exclude '*.pyc' --exclude '.pytest_cache/' "$SRC/" "$TARGET/"
+else
+  (cd "$SRC" && tar -cf - \
+      --exclude './backend/data' --exclude './backend/.venv' --exclude './backend/.env' \
+      --exclude '__pycache__' --exclude '*.pyc' --exclude '.pytest_cache' .) | (cd "$TARGET" && tar -xf -)
+fi
+[[ -f "$TARGET/backend/main.py" ]] || { echo "copy failed: $TARGET/backend/main.py missing" >&2; exit 1; }
 cd "$TARGET/backend"
 
 python3 -m venv .venv
@@ -59,7 +69,22 @@ else
   echo "no --api-key given: chat AI disabled; copy backend/.env.example to backend/.env to enable"
 fi
 
+# Optional launchd service templates (login items). The render worker is its own job on purpose:
+# soffice spawned from a uvicorn that runs under launchd loses CJK glyphs, while a bash worker launched
+# directly by launchd renders correctly. Without the worker the app still renders (in-process fallback
+# after PPTMO_RENDER_WORKER_WAIT_S seconds), just without that guarantee.
+mkdir -p "$TARGET/launchd"
+for tmpl in "$SKILL_DIR"/scripts/launchd/*.plist.tmpl; do
+  name="$(basename "$tmpl" .plist.tmpl)"
+  sed "s#__TARGET__#$TARGET#g" "$tmpl" > "$TARGET/launchd/$name.plist"
+done
+
 echo
-echo "setup complete. start with:"
-echo "  cd $TARGET/backend && .venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8090"
-echo "then open http://127.0.0.1:8090"
+echo "setup complete."
+echo "  start (foreground):"
+echo "    cd $TARGET/backend && .venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8090"
+echo "    open http://127.0.0.1:8090"
+echo "  or install as login services (recommended; includes the render worker):"
+echo "    cp $TARGET/launchd/*.plist ~/Library/LaunchAgents/"
+echo "    launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/pptlight-render-worker.plist"
+echo "    launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/pptlight.plist"

@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-from .ai import AIServiceError
+from .ai import AIServiceError, fallback_body
 
 # 每页最多回报的问题条数（防模型絮叨撑爆 observation）
 MAX_ISSUES_PER_PAGE = 8
@@ -126,31 +126,42 @@ def _post_chat(messages: List[Dict[str, Any]], max_tokens: int = 1200) -> Dict[s
         "response_format": {"type": "json_object"},
     }
     last_error: Optional[str] = None
-    for attempt in range(2):
-        payload = dict(body)
-        if attempt == 1:
-            payload.pop("response_format", None)
+    payload = dict(body)
+    dropped: set = set()
+    network_retries = 1
+    while True:
         try:
             response = requests.post(
                 f"{base}/chat/completions",
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=payload,
+                json=body,
                 timeout=180,
             )
         except requests.RequestException as exc:
             last_error = f"视觉自检请求失败：{exc}"
-            continue
-        if response.status_code >= 400:
-            last_error = f"视觉自检模型返回 {response.status_code}：{response.text[:300]}"
-            if response.status_code in (400, 422) and attempt == 0:
+            if network_retries > 0:
+                network_retries -= 1
                 continue
             break
+        if response.status_code >= 400:
+            last_error = f"视觉自检模型返回 {response.status_code}：{response.text[:300]}"
+            # 与 ai.py 同一档阶梯：先去掉模型不接受的 temperature，再去掉 response_format
+            nxt = (
+                fallback_body(payload, response.text, dropped)
+                if response.status_code in (400, 422)
+                else None
+            )
+            if nxt is None:
+                break
+            body = nxt
+            continue
         try:
             data = response.json()
             content = data["choices"][0]["message"]["content"]
             return json.loads(_strip_json(content))
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             last_error = f"视觉自检响应无法解析：{exc}"
+            break
     raise VisionError(last_error or "视觉自检调用失败")
 
 
